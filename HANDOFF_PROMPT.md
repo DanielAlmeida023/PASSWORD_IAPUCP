@@ -43,8 +43,14 @@ LB público: 1.º SciTeX 0.51938 · 2.º 0.51030 · 3.º 0.50912 · 4.º 0.50570
 | FNO compacto 8×6 wd 4e-2 | 0.3685 | — | DESCARTADO |
 | UNet loss U,V ×1.3 | 0.3854 | — | DESCARTADO |
 | UNet pesos por recencia "plan" | 0.3864 | — | DESCARTADO (pero fold3 0.3936 ↑) |
-| Blend 4 (cnx42, ms102, ms777, unet42) uniforme | 0.4060 | **0.50029** | envío actual |
-| Blend 6 (+unet203, +fno304) uniforme | **0.4091** | **0.50419** | **listo**: `submissions/sub_20261126_vn6_uniform_cv0.4091.csv`, modelo en `models_candidates/vn6/` (36 MB) |
+| Blend 4 (cnx42, ms102, ms777, unet42) uniforme | 0.4060 | **0.50029** | envío anterior |
+| Blend 6 (+unet203, +fno304) uniforme | 0.4091 | **0.50419** | `submissions/sub_20261126_vn6_uniform_cv0.4091.csv`, `models_candidates/vn6/` (36 MB) |
+| **Suite `-z0` (`ZeroZPhysBranch` + 2.5D `Seq*` `T=16` 4× TTA)** | | | **Rama `00Z` física dedicada (wrfinput 123/123 días) + familias 2.5D (`seq_model.py`, `zero_z.py`)** |
+| UNet-z0 s203 / SeqUNet-z0 s42 / ConvNeXt-z0 s42 | **0.3950 / 0.3949 / 0.3943** | — | `+0.0086` a `+0.0116` individual por familia frente a v8 sin `-z0` |
+| CNXUNet-z0 s42 / MultiScale-z0 s102 / Axial-z0 s42 | **0.3936 / 0.3913 / 0.3881** | — | nuevas familias `cnxunet`, `axial`, `sequnet`, `seqfno`, `seqcnx`, `seqaxial` |
+| **`vn8_z0_uniform` (8 familias `-z0`, 48.5 MB FP32)** | **0.4175** | **0.50231** | `03-21Z=0.4093`, perdió `-0.00188` vs `vn6` en LB (stop-epoch temprano en viento + extrapolación seca `delta_w` en `00Z`): `models_candidates/vn8_z0/` |
+| **`vn10_aa_mos_pure` (10 modelos puros `-aa` + `DualSVD-MOS` 15 %, 78.2 MB FP32)** | **0.4124** | *pendiente OK* | **Cero `-z0` / cero override `00Z`** (`03-21Z=0.4095`, `+0.0033` CV vs `vn6`): `submissions/sub_20261128_vn10_aa_mos_pure_cv0.4124.csv`, `models_candidates/vn10_aa_mos_pure/` |
+| **`vn18_hybrid_z0` (18 modelos: 9 `-aa`/puros + 8 `-z0` + `DualSVD-MOS` 12 % + `ZeroZStandalone` seco, 67.2 MB FP16)** | **0.4199** | **0.50738** | **Nuevo récord del equipo (#9 LB, `+0.00319` vs `vn6` y `+0.00507` vs `vn8_z0`), récord en los 3 folds (`f1=0.3931 f2=0.4501 f3=0.4125`), `03-21Z=0.4115`**: `submissions/sub_20261128_vn18_hybrid_z0_cv0.4199.csv`, `models_candidates/vn18_hybrid_z0/` |
 | EnsembleV8 viejo (blend uniforme) | — | 0.49976 | calibración |
 | EnsembleV8 viejo (blend optimizado) | 0.4100* | 0.49844 | *optimista (época elegida en val) |
 | EnsembleV8 sin FNO | — | 0.49464 | el FNO aporta |

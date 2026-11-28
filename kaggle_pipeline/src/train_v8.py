@@ -27,6 +27,7 @@ import torch.nn.functional as F
 
 from experiment_logger import ExperimentLogger
 from train import evaluate_skill_score, smooth_2d
+from zero_z import ZeroZPhysBranch
 from train_v7 import (
     DATA_DIR,
     EXPERIMENTS_DIR,
@@ -102,6 +103,135 @@ class DirectPhysicalAnchor(nn.Module):
         t_anchor = anchor[..., 1:2] + self.lapse_rate_h[h] * self.dem_delta_km
         anchor_adj = torch.cat([rh_anchor, t_anchor, anchor[..., 2:4]], dim=-1)
         return anchor_adj + self.diurnal_bias[h] + res * self.anom_sd
+
+
+class AdaptivePhysicalAnchor(nn.Module):
+    """
+    Ancla física adaptativa (+40 params): aprende pesos softmax sobre los 9 lags GFS por variable
+    (corrige desfase de fase RH +1h / V -0.5h) y escala de anomalía GFS->WRF por variable
+    (corrige amplificación seca RH ~1.19x y amortiguación T ~0.73x / V ~0.77x).
+    """
+
+    def __init__(self, grid, dem_delta_km, mu_x, sd_x, anom_sd):
+        super().__init__()
+        self.register_buffer("grid", grid)
+        self.register_buffer("dem_delta_km", dem_delta_km[None, :, :, None])
+        self.register_buffer("mu_x", mu_x)
+        self.register_buffer("sd_x", sd_x)
+        self.register_buffer("anom_sd", anom_sd)
+
+        lag_bias = torch.zeros(4, 9)
+        lag_bias[:, 4] = 3.5
+        self.register_buffer("lag_bias", lag_bias)
+        self.lag_logits = nn.Parameter(torch.zeros(4, 9))
+        self.gfs_scale_delta = nn.Parameter(torch.zeros(4))
+        self.lapse_rate_h = nn.Parameter(torch.full((24, 1, 1, 1), -5.0))
+        self.rh_elev_h = nn.Parameter(torch.zeros(24, 1, 1, 1))
+        self.diurnal_bias = nn.Parameter(torch.zeros(24, 70, 35, 4))
+
+    def forward(self, w_norm: torch.Tensor, h: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+        B = w_norm.shape[0]
+        w_lag = F.softmax(self.lag_logits + self.lag_bias, dim=-1)  # (4, 9)
+        x_mix_norm = torch.einsum("blhwv,vl->bhwv", w_norm, w_lag)
+        gfs_scale = (1.0 + self.gfs_scale_delta).clamp(0.2, 2.0)
+        x_mix_phys = x_mix_norm * (self.sd_x * gfs_scale) + self.mu_x
+        anchor = F.grid_sample(
+            x_mix_phys.permute(0, 3, 1, 2),
+            self.grid.expand(B, -1, -1, -1),
+            mode="bilinear",
+            align_corners=True,
+        ).permute(0, 2, 3, 1)
+
+        rh_anchor = anchor[..., 0:1] + self.rh_elev_h[h] * self.dem_delta_km
+        t_anchor = anchor[..., 1:2] + self.lapse_rate_h[h] * self.dem_delta_km
+        anchor_adj = torch.cat([rh_anchor, t_anchor, anchor[..., 2:4]], dim=-1)
+        return anchor_adj + self.diurnal_bias[h] + res * self.anom_sd
+
+
+class DirectBCAnchor(nn.Module):
+    """
+    Ancla física Bias-Corrected GFS: GFS_bil(t) + bc_bias_trn[h] + ajuste residual fino.
+    - `bc_bias` (24, 70, 35, 4) es un buffer congelado inicializado estrictamente desde `trn_mask`
+      con pesos de recencia (arranca en ~+0.224 ALL / ~+0.686 en 00Z, cero fuga y cero sesgo de borde).
+    - Mantiene pendiente exacta 1.0 sobre GFS_bil(t) -> extrapola 1:1 al régimen seco de julio-agosto.
+    - `hour_res_scale` permite modular la amplitud del residuo neuronal por hora UTC y variable.
+    """
+
+    def __init__(self, grid, dem_delta_km, mu_x, sd_x, anom_sd):
+        super().__init__()
+        self.register_buffer("grid", grid)
+        self.register_buffer("dem_delta_km", dem_delta_km[None, :, :, None])
+        self.register_buffer("mu_x", mu_x)
+        self.register_buffer("sd_x", sd_x)
+        self.register_buffer("anom_sd", anom_sd)
+        self.register_buffer("bc_bias", torch.zeros(24, 70, 35, 4))
+        self.diurnal_delta = nn.Parameter(torch.zeros(24, 70, 35, 4))
+        self.hour_res_scale = nn.Parameter(torch.ones(24, 1, 1, 4))
+
+    @torch.no_grad()
+    def init_from_train(
+        self,
+        xt_trn: torch.Tensor,
+        y_trn: torch.Tensor,
+        h_trn: torch.Tensor,
+        weights: torch.Tensor = None,
+    ) -> None:
+        """Warm-start exacto de `bc_bias` usando EXCLUSIVAMENTE muestras de `trn_mask`."""
+        if xt_trn.shape[0] == 0:
+            return
+        dev = self.grid.device
+        B_all = xt_trn.shape[0]
+        sum_diff = torch.zeros(24, 70, 35, 4, device=dev, dtype=torch.float64)
+        sum_w = torch.zeros(24, 1, 1, 1, device=dev, dtype=torch.float64)
+        for s in range(0, B_all, 128):
+            e = min(B_all, s + 128)
+            x_c = xt_trn[s:e].to(dev) * self.sd_x + self.mu_x
+            x_up = F.grid_sample(
+                x_c.permute(0, 3, 1, 2),
+                self.grid.expand(e - s, -1, -1, -1),
+                mode="bilinear",
+                align_corners=True,
+            ).permute(0, 2, 3, 1)
+            diff = (y_trn[s:e].to(dev) - x_up).double()
+            wc = (
+                weights[s:e].to(dev, dtype=torch.float64)
+                if weights is not None
+                else torch.ones(e - s, device=dev, dtype=torch.float64)
+            )
+            hc = h_trn[s:e].to(dev)
+            for h_val in torch.unique(hc):
+                hi = int(h_val.item())
+                m = hc == hi
+                sum_diff[hi] += (diff[m] * wc[m, None, None, None]).sum(dim=0)
+                sum_w[hi] += wc[m].sum()
+        valid = sum_w > 0
+        out = torch.where(valid, sum_diff / (sum_w + 1e-8), torch.zeros_like(sum_diff))
+        self.bc_bias.copy_(out.float())
+
+    def forward(self, xt: torch.Tensor, h: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+        B = xt.shape[0]
+        xt_phys = xt * self.sd_x + self.mu_x
+        anchor = F.grid_sample(
+            xt_phys.permute(0, 3, 1, 2),
+            self.grid.expand(B, -1, -1, -1),
+            mode="bilinear",
+            align_corners=True,
+        ).permute(0, 2, 3, 1)
+        return anchor + self.bc_bias[h] + self.diurnal_delta[h] + res * (self.anom_sd * self.hour_res_scale[h])
+
+
+class HourFiLM(nn.Module):
+    """Modulación afín FiLM condicionada por hora UTC (Embedding(24, 2*C)), inicializada en identidad."""
+
+    def __init__(self, n_hours: int, channels: int):
+        super().__init__()
+        self.emb = nn.Embedding(n_hours, channels * 2)
+        nn.init.zeros_(self.emb.weight)
+
+    def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        gb = self.emb(h).unsqueeze(-1).unsqueeze(-1)
+        gamma, beta = gb.chunk(2, dim=1)
+        return x * (1.0 + gamma) + beta
 
 
 def _fuse_highres_v8(
@@ -221,6 +351,10 @@ class _DirectResBaseV8(nn.Module):
         anom_sd: torch.Tensor,
         dropout: float = 0.15,
         wind_head: bool = False,
+        adaptive_anchor: bool = False,
+        zero_z: bool = False,
+        bc_anchor: bool = False,
+        hour_film: bool = False,
     ):
         super().__init__()
         # n_topo = 10 (train.build_topographic_features) o 10 + extra (topo_extra.py, run_cv --topo-extra):
@@ -228,34 +362,77 @@ class _DirectResBaseV8(nn.Module):
         self.n_topo = int(topo_features.shape[0])
         assert self.n_topo >= 3, f"topo_features debe tener >= 3 canales (dem, dy, dx), tiene {self.n_topo}"
         self.wind_head = bool(wind_head)
+        self.adaptive_anchor = bool(adaptive_anchor)
+        self.zero_z = bool(zero_z)
+        self.bc_anchor = bool(bc_anchor)
+        self.hour_film = bool(hour_film)
         self.register_buffer("topo", topo_features[None])
         self.register_buffer("lapse_delta", lapse_delta_norm[None, None])
         self.register_buffer("dem_delta_km_2d", dem_delta_km)
         self.temporal_mixer = TemporalLagMixer(d_t=24, num_heads=4, dropout=min(dropout, 0.08))
         self.learned_static = nn.Parameter(torch.zeros(1, 12, 70, 35))
         nn.init.normal_(self.learned_static, mean=0.0, std=0.01)
-        self.anchor = DirectPhysicalAnchor(grid, dem_delta_km, mu_x, sd_x, anom_sd)
+        if self.bc_anchor:
+            self.anchor = DirectBCAnchor(grid, dem_delta_km, mu_x, sd_x, anom_sd)
+        elif self.adaptive_anchor:
+            self.anchor = AdaptivePhysicalAnchor(grid, dem_delta_km, mu_x, sd_x, anom_sd)
+        else:
+            self.anchor = DirectPhysicalAnchor(grid, dem_delta_km, mu_x, sd_x, anom_sd)
+        if self.hour_film:
+            self.hour_film_gfs = HourFiLM(24, 98)
+            self.hour_film_hi = HourFiLM(24, 37 + self.n_topo)
+        if self.zero_z:
+            self.branch_00z = ZeroZPhysBranch(
+                grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
+                w0=24, dropout=max(dropout, 0.20),
+            )
+
+    def _apply_anchor(
+        self,
+        w_norm: torch.Tensor,
+        xt: torch.Tensor,
+        h: torch.Tensor,
+        res: torch.Tensor,
+        grad_norm: torch.Tensor = None,
+        td_norm: torch.Tensor = None,
+    ) -> torch.Tensor:
+        y = self.anchor(w_norm, h, res) if (self.adaptive_anchor and not self.bc_anchor) else self.anchor(xt, h, res)
+        if self.zero_z and grad_norm is not None and td_norm is not None:
+            m0 = h == 0
+            if bool(m0.any()):
+                out = y.clone()
+                out[m0] = self.branch_00z(xt[m0], grad_norm[m0], td_norm[m0])
+                return out
+        return y
 
     def _encode_inputs(self, w_norm, m24_norm, s24_norm, grad_norm, td_norm, h):
         gfs_in, xt, h_vec = _assemble_v7_gfs_tensor(w_norm, m24_norm, s24_norm, grad_norm, td_norm, h.float())
         t_mix = self.temporal_mixer(w_norm)
         gfs_full = torch.cat([gfs_in, t_mix], dim=1)  # 74 + 24 = 98 canales
+        if self.hour_film:
+            gfs_full = self.hour_film_gfs(gfs_full, h)
         return gfs_full, xt, h_vec
 
     def _fuse(self, f_low, xt, m24_norm, s24_norm, grad_norm, td_norm, h_vec):
-        return _fuse_highres_v8(
+        fused, topo_b, oro_feats = _fuse_highres_v8(
             f_low, xt, m24_norm, s24_norm, grad_norm, td_norm, h_vec,
             self.anchor.grid, self.topo, self.lapse_delta, self.dem_delta_km_2d,
             self.anchor.mu_x, self.anchor.sd_x, self.learned_static,
         )
+        if self.hour_film:
+            h_idx = torch.remainder(torch.round(torch.atan2(h_vec[:, 0], h_vec[:, 1]) * (12.0 / np.pi)), 24).long()
+            w_ch = f_low.shape[1]
+            fused = torch.cat([fused[:, :w_ch], self.hour_film_hi(fused[:, w_ch:], h_idx)], dim=1)
+        return fused, topo_b, oro_feats
 
 
 class DirectResConvNeXtV8(_DirectResBaseV8):
     """Familia 1 v8: ConvNeXt 7x7 dilatado con TemporalLagMixer + CrossAttn + DirectPhysicalAnchor."""
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=84, dropout=0.15,
-                 wind_head: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head)
+                 wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
+                 bc_anchor: bool = False, hour_film: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
         self.gfs_stem = nn.Sequential(
             nn.Conv2d(98, w, 3, padding=1),
             nn.GroupNorm(1, w),
@@ -284,15 +461,16 @@ class DirectResConvNeXtV8(_DirectResBaseV8):
         feat = self.blocks(self.cross_attn(self.highres_stem(fused), f_low))
         head_in = torch.cat([feat, topo_b, oro_feats], dim=1)
         res = torch.cat([self.head_thermo(head_in), self.head_wind(head_in)], dim=1).permute(0, 2, 3, 1)
-        return self.anchor(xt, h, res)
+        return self._apply_anchor(w_norm, xt, h, res, grad_norm, td_norm)
 
 
 class DirectResMultiScaleV8(_DirectResBaseV8):
     """Familia 2 v8: Bloques Multi-Escala (3x3 + 7x7 dilatado) con TemporalLagMixer + DirectPhysicalAnchor."""
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=96, dropout=0.18,
-                 wind_head: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head)
+                 wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
+                 bc_anchor: bool = False, hour_film: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
         self.gfs_stem = nn.Sequential(
             nn.Conv2d(98, w, 3, padding=1),
             nn.GroupNorm(1, w),
@@ -320,15 +498,16 @@ class DirectResMultiScaleV8(_DirectResBaseV8):
         feat = self.blocks(self.cross_attn(self.highres_stem(fused), f_low))
         head_in = torch.cat([feat, topo_b, oro_feats], dim=1)
         res = torch.cat([self.head_thermo(head_in), self.head_wind(head_in)], dim=1).permute(0, 2, 3, 1)
-        return self.anchor(xt, h, res)
+        return self._apply_anchor(w_norm, xt, h, res, grad_norm, td_norm)
 
 
 class DirectResUNetV8(_DirectResBaseV8):
     """Familia 3 v8: U-Net 3 niveles + CrossAttn en 18x9 convertida a DirectPhysicalAnchor."""
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=64, dropout=0.14,
-                 wind_head: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head)
+                 wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
+                 bc_anchor: bool = False, hour_film: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
         self.gfs_enc = nn.Sequential(
             nn.Conv2d(98, w, 3, padding=1, bias=False),
             nn.GroupNorm(8, w),
@@ -367,15 +546,16 @@ class DirectResUNetV8(_DirectResBaseV8):
         d1 = self.dec1(torch.cat([s1, F.interpolate(d2, size=s1.shape[-2:], mode="bilinear", align_corners=True)], dim=1))
         head_in = torch.cat([d1, topo_b, oro_feats], dim=1)
         res = torch.cat([self.head_thermo(head_in), self.head_wind(head_in)], dim=1).permute(0, 2, 3, 1)
-        return self.anchor(xt, h, res)
+        return self._apply_anchor(w_norm, xt, h, res, grad_norm, td_norm)
 
 
 class DirectResFNOV8(_DirectResBaseV8):
     """Familia 4 v8: FNO compacto regularizado (w=32, modes 12x8) con CrossAttn + DirectPhysicalAnchor."""
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=32, dropout=0.18,
-                 wind_head: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head)
+                 wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
+                 bc_anchor: bool = False, hour_film: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
         self.gfs_stem = nn.Sequential(
             nn.Conv2d(98, w, 3, padding=1, bias=False),
             nn.GroupNorm(8, w),
@@ -400,7 +580,159 @@ class DirectResFNOV8(_DirectResBaseV8):
         feat = self.fno_layers(self.cross_attn(self.lift(fused), f_low))
         head_in = torch.cat([feat, topo_b, oro_feats], dim=1)
         res = torch.cat([self.head_thermo(head_in), self.head_wind(head_in)], dim=1).permute(0, 2, 3, 1)
-        return self.anchor(xt, h, res)
+        return self._apply_anchor(w_norm, xt, h, res, grad_norm, td_norm)
+
+
+class AxialAttentionBlock2D(nn.Module):
+    """Atención Axial E-O (filas) + N-S (columnas) sobre 35x18 con convolución local 3x3 y FFN."""
+
+    def __init__(self, dim: int, h_size: int = 35, w_size: int = 18, num_heads: int = 4, dropout: float = 0.14):
+        super().__init__()
+        groups = 8 if dim % 8 == 0 else 4
+        self.norm1 = nn.GroupNorm(groups, dim)
+        self.row_pos = nn.Parameter(0.02 * torch.randn(1, w_size, dim))
+        self.row_attn = nn.MultiheadAttention(dim, num_heads, dropout=0.05, batch_first=True)
+        self.norm2 = nn.GroupNorm(groups, dim)
+        self.col_pos = nn.Parameter(0.02 * torch.randn(1, h_size, dim))
+        self.col_attn = nn.MultiheadAttention(dim, num_heads, dropout=0.05, batch_first=True)
+        self.local_mix = nn.Conv2d(dim, dim, 3, padding=1, groups=dim)
+        self.norm3 = nn.GroupNorm(groups, dim)
+        self.ffn = nn.Sequential(
+            nn.Conv2d(dim, dim * 2, 1),
+            nn.GELU(),
+            nn.Dropout2d(dropout) if dropout > 0 else nn.Identity(),
+            nn.Conv2d(dim * 2, dim, 1),
+        )
+        self.gamma = nn.Parameter(1e-2 * torch.ones(1, dim, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        xr = self.norm1(x).permute(0, 2, 3, 1).reshape(B * H, W, C) + self.row_pos
+        ar, _ = self.row_attn(xr, xr, xr, need_weights=False)
+        x = x + ar.reshape(B, H, W, C).permute(0, 3, 1, 2)
+
+        xc = self.norm2(x).permute(0, 3, 2, 1).reshape(B * W, H, C) + self.col_pos
+        ac, _ = self.col_attn(xc, xc, xc, need_weights=False)
+        x = x + ac.reshape(B, W, H, C).permute(0, 3, 2, 1)
+
+        xm = self.norm3(x + self.local_mix(x))
+        return x + self.gamma * self.ffn(xm)
+
+
+class DirectResAxialNetV8(_DirectResBaseV8):
+    """Familia 5 v8: Atención Axial 2D (E-O + N-S en 35x18) + CrossAttn + DirectPhysicalAnchor."""
+
+    def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=64, dropout=0.14,
+                 wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
+                 bc_anchor: bool = False, hour_film: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+        groups = 8 if w % 8 == 0 else 4
+        self.gfs_stem = nn.Sequential(
+            nn.Conv2d(98, w, 3, padding=1, bias=False),
+            nn.GroupNorm(groups, w),
+            nn.GELU(),
+            CompactResBlock(w, dropout=dropout * 0.5),
+            CompactResBlock(w, dropout=dropout * 0.5),
+        )
+        self.stem_hi = nn.Sequential(
+            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1, bias=False),
+            nn.GroupNorm(groups, w),
+            nn.GELU(),
+            CompactResBlock(w, dropout=dropout * 0.5),
+        )
+        self.down = nn.Sequential(nn.Conv2d(w, w, 3, stride=2, padding=1, bias=False), nn.GroupNorm(groups, w), nn.GELU())
+        self.axial = nn.Sequential(
+            AxialAttentionBlock2D(w, h_size=35, w_size=18, num_heads=4, dropout=dropout),
+            AxialAttentionBlock2D(w, h_size=35, w_size=18, num_heads=4, dropout=dropout),
+            AxialAttentionBlock2D(w, h_size=35, w_size=18, num_heads=4, dropout=dropout),
+            AxialAttentionBlock2D(w, h_size=35, w_size=18, num_heads=4, dropout=dropout),
+        )
+        self.cross_attn = GFS2WRFCrossAttention(high_ch=w, gfs_ch=w, d_attn=64, num_heads=4)
+        self.dec = nn.Sequential(
+            nn.Conv2d(w * 2, w, 3, padding=1, bias=False),
+            nn.GroupNorm(groups, w),
+            nn.GELU(),
+            CompactResBlock(w, dropout=dropout * 0.5),
+        )
+        head_in = w + 2 + self.n_topo
+        self.head_thermo = nn.Sequential(nn.Conv2d(head_in, w // 2, 3, padding=1), nn.GELU(), nn.Conv2d(w // 2, 2, 1))
+        self.head_wind = make_wind_head(head_in, w // 2, wind_head)
+
+    def forward(self, w_norm, m24_norm, s24_norm, grad_norm, td_norm, h):
+        gfs_full, xt, h_vec = self._encode_inputs(w_norm, m24_norm, s24_norm, grad_norm, td_norm, h)
+        f_low = self.gfs_stem(gfs_full)
+        fused, topo_b, oro_feats = self._fuse(f_low, xt, m24_norm, s24_norm, grad_norm, td_norm, h_vec)
+        s_hi = self.stem_hi(fused)
+        s_mid = self.cross_attn(self.axial(self.down(s_hi)), f_low)
+        feat = self.dec(torch.cat([s_hi, F.interpolate(s_mid, size=s_hi.shape[-2:], mode="bilinear", align_corners=True)], dim=1))
+        head_in = torch.cat([feat, topo_b, oro_feats], dim=1)
+        res = torch.cat([self.head_thermo(head_in), self.head_wind(head_in)], dim=1).permute(0, 2, 3, 1)
+        return self._apply_anchor(w_norm, xt, h, res, grad_norm, td_norm)
+
+
+class DirectResCNXUNetV8(_DirectResBaseV8):
+    """Familia 6 v8: U-Net 3 niveles con bloques ConvNeXt 7x7 dilatados + CrossAttn en cuello 18x9."""
+
+    def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=64, dropout=0.14,
+                 wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
+                 bc_anchor: bool = False, hour_film: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+        self.gfs_enc = nn.Sequential(
+            nn.Conv2d(98, w, 3, padding=1),
+            nn.GroupNorm(1, w),
+            nn.GELU(),
+            ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
+            ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
+        )
+        self.enc1 = nn.Sequential(
+            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1),
+            nn.GroupNorm(1, w),
+            nn.GELU(),
+            ConvNeXtBlock2D(w, 7, 1, 3, dropout),
+            ConvNeXtBlock2D(w, 7, 2, 3, dropout),
+        )
+        self.enc2 = nn.Sequential(
+            nn.Conv2d(w, w * 2, 3, stride=2, padding=1),
+            nn.GroupNorm(1, w * 2),
+            nn.GELU(),
+            ConvNeXtBlock2D(w * 2, 7, 1, 3, dropout),
+        )
+        self.enc3 = nn.Sequential(
+            nn.Conv2d(w * 2, w * 2, 3, stride=2, padding=1),
+            nn.GroupNorm(1, w * 2),
+            nn.GELU(),
+            ConvNeXtBlock2D(w * 2, 5, 1, 3, dropout * 1.2),
+        )
+        self.cross_attn = GFS2WRFCrossAttention(high_ch=w * 2, gfs_ch=w, d_attn=64, num_heads=4)
+        self.dec2 = nn.Sequential(
+            nn.Conv2d(w * 4, w * 2, 1),
+            nn.GroupNorm(1, w * 2),
+            nn.GELU(),
+            ConvNeXtBlock2D(w * 2, 7, 1, 2, dropout),
+        )
+        self.dec1 = nn.Sequential(
+            nn.Conv2d(w * 3, w, 1),
+            nn.GroupNorm(1, w),
+            nn.GELU(),
+            ConvNeXtBlock2D(w, 7, 1, 2, dropout * 0.5),
+            ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
+        )
+        head_in = w + 2 + self.n_topo
+        self.head_thermo = nn.Sequential(nn.Conv2d(head_in, w // 2, 3, padding=1), nn.GELU(), nn.Conv2d(w // 2, 2, 1))
+        self.head_wind = make_wind_head(head_in, w // 2, wind_head)
+
+    def forward(self, w_norm, m24_norm, s24_norm, grad_norm, td_norm, h):
+        gfs_full, xt, h_vec = self._encode_inputs(w_norm, m24_norm, s24_norm, grad_norm, td_norm, h)
+        f_low = self.gfs_enc(gfs_full)
+        fused, topo_b, oro_feats = self._fuse(f_low, xt, m24_norm, s24_norm, grad_norm, td_norm, h_vec)
+        s1 = self.enc1(fused)
+        s2 = self.enc2(s1)
+        s3 = self.cross_attn(self.enc3(s2), f_low)
+        d2 = self.dec2(torch.cat([s2, F.interpolate(s3, size=s2.shape[-2:], mode="bilinear", align_corners=True)], dim=1))
+        d1 = self.dec1(torch.cat([s1, F.interpolate(d2, size=s1.shape[-2:], mode="bilinear", align_corners=True)], dim=1))
+        head_in = torch.cat([d1, topo_b, oro_feats], dim=1)
+        res = torch.cat([self.head_thermo(head_in), self.head_wind(head_in)], dim=1).permute(0, 2, 3, 1)
+        return self._apply_anchor(w_norm, xt, h, res, grad_norm, td_norm)
 
 
 class EnsembleV8(nn.Module):

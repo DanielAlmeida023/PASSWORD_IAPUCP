@@ -629,6 +629,24 @@ def predict_v7(net: nn.Module, Wn, Mn, Sn, Gn, Tn, h_all, device: str, bs: int =
     return np.concatenate(preds, axis=0)
 
 
+def _apply_same_hour_mixup_v7(xb, mb, sb, gb, tb, yb, wb, hb, alpha: float, p: float):
+    """MixUp físico por pareja aleatoria de la misma hora UTC (preserva ciclo diurno y relieve)."""
+    B = xb.shape[0]
+    perm = torch.arange(B, device=xb.device)
+    for hu in torch.unique(hb):
+        idx = torch.where(hb == hu)[0]
+        if len(idx) > 1:
+            perm[idx] = idx[torch.randperm(len(idx), device=xb.device)]
+    lam = torch.tensor(np.random.beta(alpha, alpha, size=(B,)).astype(np.float32), device=xb.device)
+    lam = torch.where(torch.rand(B, device=xb.device) < p, lam, torch.ones_like(lam))
+
+    def _mix(z):
+        w_view = lam.view(B, *([1] * (z.ndim - 1)))
+        return w_view * z + (1.0 - w_view) * z[perm]
+
+    return _mix(xb), _mix(mb), _mix(sb), _mix(gb), _mix(tb), _mix(yb), _mix(wb)
+
+
 def train_member_v7(
     name: str,
     model: nn.Module,
@@ -654,6 +672,8 @@ def train_member_v7(
     loss_weights=None,
     select_on_val: bool = True,
     stop_epoch: int = 0,
+    mixup_alpha: float = 0.0,
+    mixup_p: float = 0.5,
 ):
     """
     loss_weights : None o secuencia de 4 pesos por variable [RH, T, U, V] para la pérdida skill
@@ -671,16 +691,48 @@ def train_member_v7(
     if loss_weights is not None:
         lw_t = torch.tensor(np.asarray(loss_weights, dtype=np.float32), device=device)
         lw_t = lw_t / lw_t.sum()
+    if bool(getattr(model, "bc_anchor", False)):
+        itr0 = np.where(trn_mask)[0]
+        model.anchor.init_from_train(
+            torch.tensor(Wn[itr0, 4], dtype=torch.float32),
+            torch.tensor(Ytr[itr0], dtype=torch.float32),
+            torch.tensor(h_tr[itr0], dtype=torch.long),
+            weights=torch.tensor(sample_weights[itr0], dtype=torch.float32),
+        )
+    use_zero_z = bool(getattr(model, "zero_z", False))
+    if use_zero_z:
+        m0_trn = np.where(trn_mask & (h_tr == 0))[0]
+        if len(m0_trn) > 0:
+            model.branch_00z.init_bias_from_train(
+                torch.tensor(Wn[m0_trn, 4], dtype=torch.float32),
+                torch.tensor(Ytr[m0_trn], dtype=torch.float32),
+            )
     ema_model = copy.deepcopy(model).eval()
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"\n[{name}] Parámetros entrenables: {n_params:,} | lr={lr} | seed={seed}")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     itr = np.where(trn_mask)[0]
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=lr, total_steps=epochs * int(np.ceil(len(itr) / batch_size)), pct_start=0.15
-    )
+    total_steps = epochs * int(np.ceil(len(itr) / batch_size))
+    if use_zero_z:
+        p00z_bias = [p for n, p in model.named_parameters() if n == "branch_00z.bias_00z_norm" and p.requires_grad]
+        p00z_net = [p for n, p in model.named_parameters() if n.startswith("branch_00z.") and n != "branch_00z.bias_00z_norm" and p.requires_grad]
+        pmain = [p for n, p in model.named_parameters() if not n.startswith("branch_00z.") and p.requires_grad]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": pmain, "lr": lr, "weight_decay": weight_decay},
+                {"params": p00z_net, "lr": lr * 2.0, "weight_decay": weight_decay * 2.0},
+                {"params": p00z_bias, "lr": lr * 0.5, "weight_decay": 0.0},
+            ]
+        )
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer, max_lr=[lr, lr * 2.0, lr * 0.5], total_steps=total_steps, pct_start=0.15
+        )
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer, max_lr=lr, total_steps=total_steps, pct_start=0.15
+        )
 
     best_sc, best_state, best_src, best_ep = -1e9, None, "LIVE", 1
     best_skill_d, best_rmse_d = {}, {}
@@ -706,15 +758,28 @@ def train_member_v7(
                 xb = xb + torch.randn_like(xb) * noise_std
                 mb = mb + torch.randn_like(mb) * (noise_std * 0.5)
 
+            if mixup_alpha and mixup_alpha > 0.0:
+                xb, mb, sb, gb, tb, yb, wb = _apply_same_hour_mixup_v7(
+                    xb, mb, sb, gb, tb, yb, wb, hb, mixup_alpha, mixup_p
+                )
+
             y_pred = model(xb, mb, sb, gb, tb, hb)
-            err_sq = ((y_pred - yb) ** 2).mean(dim=(1, 2))
-            w_mse = (err_sq * wb[:, None]).sum(dim=0) / (wb.sum() + 1e-8)
-            skill_terms = torch.sqrt(w_mse + 1e-6) / clim_rmse_trn_t
-            skill_loss = skill_terms.mean() if lw_t is None else (skill_terms * lw_t).sum()
+            if use_zero_z:
+                from zero_z import compute_decoupled_skill_loss
+                skill_loss = compute_decoupled_skill_loss(y_pred, yb, wb, hb, clim_rmse_trn_t, w00z=0.125, lw_t=lw_t)
+            else:
+                err_sq = ((y_pred - yb) ** 2).mean(dim=(1, 2))
+                w_mse = (err_sq * wb[:, None]).sum(dim=0) / (wb.sum() + 1e-8)
+                skill_terms = torch.sqrt(w_mse + 1e-6) / clim_rmse_trn_t
+                skill_loss = skill_terms.mean() if lw_t is None else (skill_terms * lw_t).sum()
 
             optimizer.zero_grad()
             skill_loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+            if use_zero_z:
+                torch.nn.utils.clip_grad_norm_(pmain, max_norm=2.0)
+                torch.nn.utils.clip_grad_norm_(p00z_net + p00z_bias, max_norm=2.0)
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
             optimizer.step()
             scheduler.step()
             update_ema(ema_model, model, decay=0.992)

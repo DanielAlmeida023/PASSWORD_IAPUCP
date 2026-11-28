@@ -49,6 +49,7 @@ from ensemble_vn import (  # noqa: E402
     load_ensemble_vn,
     member_config_from_norm,
     normalize_features,
+    predict_ensemble_vn,
     shared_norm_stats,
 )
 from metrics import VARS  # noqa: E402
@@ -119,6 +120,12 @@ def predict_test(model, stats, Xte, tte, idx, device, batch_size: int = 16) -> n
     """Features sobre el test COMPLETO (para que los lags existan), predicción solo en `idx`."""
     lag_set = str(stats["lag_set"])
     W, M24, S24, GRAD, TD = build_v7_temporal_and_spatial_features(Xte, tte, lag_set=lag_set)
+    if hasattr(model, "has_sequence_members") and model.has_sequence_members():
+        f_all = normalize_features(W, M24, S24, GRAD, TD, stats)
+        return predict_ensemble_vn(
+            model, f_all["Wn"], f_all["Mn"], f_all["Sn"], f_all["Gn"], f_all["Tn"],
+            extract_hour_utc(tte), tte, idx, device, batch_size=batch_size,
+        )
     f = normalize_features(W[idx], M24[idx], S24[idx], GRAD[idx], TD[idx], stats)
     return predict_v7(model, f["Wn"], f["Mn"], f["Sn"], f["Gn"], f["Tn"], extract_hour_utc(tte[idx]), device, bs=batch_size)
 
@@ -126,7 +133,8 @@ def predict_test(model, stats, Xte, tte, idx, device, batch_size: int = 16) -> n
 def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None, data_dir=None, id_exp: Optional[str] = None,
            cv_media: Optional[float] = None, lb: Optional[float] = None, blend_key: Optional[str] = None, tol: float = 0.05,
            fp16_threshold_mb: float = FP16_THRESHOLD_MB, device: Optional[str] = None, submission_copy=None,
-           batch_size: int = 16, strict_verify: bool = True) -> Dict:
+           batch_size: int = 16, strict_verify: bool = True,
+           zero_z_override: Optional[Path] = None, zero_z_alpha: float = 1.0) -> Dict:
     from check_submission import build_submission, check_submission, check_submission_df
     import pandas as pd
 
@@ -140,19 +148,36 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
 
     # 1) refits + stats compartidas (assert) + blend
     norms, cfgs, sds = load_refits(members, refit_dir)
+    z0_cfg, z0_sd, z0_pred_ref = None, None, None
+    if zero_z_override is not None:
+        z0_model_path = Path(zero_z_override)
+        z0_norm_path = z0_model_path.parent / "norm_zeroz_standalone.npz"
+        z0_norm = dict(np.load(z0_norm_path))
+        shared_norm_stats([norms[0], z0_norm], [members[0], "zeroz_standalone"])
+        z0_cfg = {
+            "n_members": int(np.asarray(z0_norm["n_members"])),
+            "w0": int(np.asarray(z0_norm["w0"])),
+            "seeds": [int(x) for x in np.asarray(z0_norm["seeds"]).tolist()],
+            "alpha": float(zero_z_alpha),
+        }
+        z0_sd = torch.load(z0_model_path, map_location="cpu", weights_only=True)
+        z0_pred_ref = load_pred_test("zeroz_standalone", z0_cfg["seeds"][0], z0_model_path.parent)
     stats = shared_norm_stats(norms, members)
     lag_set = str(stats["lag_set"])
     W, blend_src = resolve_blend(blend, members, blend_key)
-    print(f"[export] {len(members)} miembros | lag_set={lag_set} | blend={blend_src} | device={device}")
+    print(f"[export] {len(members)} miembros | lag_set={lag_set} | blend={blend_src} | z0_override={bool(z0_cfg)} | device={device}")
     for c, w in zip(cfgs, W):
         print(f"   {c['name']:28s} arch={c['arch']:10s} w={c['width']:3d} fno_modes={c['fno_modes']} "
-              f"topo_extra={c.get('topo_extra', False)} wind_head={c.get('wind_head', False)} | pesos {VARS}: "
+              f"topo_extra={c.get('topo_extra', False)} wind_head={c.get('wind_head', False)} "
+              f"aa={c.get('adaptive_anchor', False)} | pesos {VARS}: "
               + " ".join(f"{x:.3f}" for x in w))
 
     # 2) armar EnsembleVN con los state_dicts de cada refit (carga estricta)
     static = dict(np.load(data_file("static.npz", data_dir)))
-    model = build_ensemble_vn(static, stats, cfgs, W, device)
+    model = build_ensemble_vn(static, stats, cfgs, W, device, zero_z_override_cfg=z0_cfg)
     model.load_members(sds)
+    if z0_sd is not None:
+        model.load_zero_z_override(z0_sd)
     model.eval()
     n_params = int(sum(p.numel() for p in model.parameters()))
 
@@ -161,6 +186,7 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
     p_model, p_stats = out_dir / "modelo.pt", out_dir / "norm_stats.npz"
     torch.save(sd, p_model)
     lag_cfg = LAG_SETS[lag_set]
+    extra_stats = {"zero_z_override_config": np.array(json.dumps(z0_cfg))} if z0_cfg else {}
     np.savez_compressed(
         p_stats,
         **{k: v for k, v in stats.items() if k != "lag_set"},
@@ -172,6 +198,7 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
         lag_window=np.array(lag_cfg["window"]), lag_causal=np.array(lag_cfg["causal"]),
         weights_dtype=np.array(dtype),
         exp_id=np.array(id_exp),
+        **extra_stats,
     )
     size_mb = p_model.stat().st_size / 1e6
     print(f"[export] {p_model} ({size_mb:.2f} MB, {dtype}; float32 serían {mb32:.2f} MB) | {p_stats} | {n_params:,} params")
@@ -198,6 +225,12 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
         assert np.array_equal(t, tte), f"times de pred_test_{nm} != test.npz"
         pts.append(p[idx])
     ref = np.einsum("mnhwv,mv->nhwv", np.stack(pts), W, optimize=True)
+    if z0_pred_ref is not None:
+        p0, t0 = z0_pred_ref
+        assert np.array_equal(t0, tte), "times de pred_test_zeroz_standalone != test.npz"
+        m0 = extract_hour_utc(tte[idx]) == 0
+        ref[m0] = float(zero_z_alpha) * p0[idx][m0] + (1.0 - float(zero_z_alpha)) * ref[m0]
+        ref[..., 0] = np.clip(ref[..., 0], 0.0, 100.0)
     diff = {v: float(np.abs(pred[..., k] - ref[..., k]).max()) for k, v in enumerate(VARS)}
     mean_diff = {v: float(np.abs(pred[..., k] - ref[..., k]).mean()) for k, v in enumerate(VARS)}
     print(f"[export] modelo exportado vs blend(pred_test_*): max|diff| {diff} | mean|diff| {mean_diff} (tol {tol}; "
@@ -245,6 +278,7 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
         if cv_media is not None else {},
         "kaggle": {"public_lb": lb} if lb is not None else {},
         "members": [dict(c, params=int(sum(p.numel() for p in m.parameters()))) for c, m in zip(cfgs, model.members)],
+        **({"zero_z_override": z0_cfg} if z0_cfg else {}),
         "blend_weights_order": members,
         "blend_weights_per_var": {v: [round(float(x), 6) for x in W[:, k]] for k, v in enumerate(VARS)},
         "blend_source": blend_src,
@@ -280,13 +314,17 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", default=None)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--submission-copy", default=None, help="copiar además la submission aquí (p. ej. submission.csv)")
+    ap.add_argument("--zero-z-override", default=None, help="ruta a refit/zeroz_standalone.pt para reemplazo desacoplado 00Z")
+    ap.add_argument("--zero-z-alpha", type=float, default=1.0, help="peso del módulo 00Z standalone en horas h == 0 (default 1.0)")
     return ap
 
 
 def main(argv=None) -> Dict:
     a = build_parser().parse_args(argv)
     return export(a.members, a.blend, a.refit_dir, a.out, a.sub_dir, a.data_dir, a.id_exp, a.cv_media, a.lb, a.blend_key,
-                  a.tol, a.fp16_threshold_mb, a.device, a.submission_copy, a.batch_size)
+                  a.tol, a.fp16_threshold_mb, a.device, a.submission_copy, a.batch_size,
+                  zero_z_override=Path(a.zero_z_override) if a.zero_z_override else None,
+                  zero_z_alpha=float(a.zero_z_alpha))
 
 
 if __name__ == "__main__":

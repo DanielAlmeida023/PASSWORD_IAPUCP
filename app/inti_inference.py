@@ -230,6 +230,14 @@ def predict_sequence(
     idx = np.arange(len(t)) if out_idx is None else np.asarray(out_idx, dtype=np.int64)
     runner = get_runner(static)
     W, M24, S24, GRAD, TD = build_features(X, t, lag_set=runner["lag_set"])
+    if runner["arch"] == "ensemble_vn" and runner["model"].has_sequence_members():
+        from ensemble_vn import predict_ensemble_vn
+
+        feats_all = normalize_features(W, M24, S24, GRAD, TD, runner["stats"])
+        return predict_ensemble_vn(
+            runner["model"], feats_all["Wn"], feats_all["Mn"], feats_all["Sn"], feats_all["Gn"], feats_all["Tn"],
+            extract_hour_utc(t), t, idx, runner["device"], batch_size=batch_size,
+        )
     feats = normalize_features(W[idx], M24[idx], S24[idx], GRAD[idx], TD[idx], runner["stats"])
     h = extract_hour_utc(t[idx])
     dev = runner["device"]

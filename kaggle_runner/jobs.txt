@@ -25,3 +25,16 @@ cv-unet-topox-wh-s203 | --model unet --seed 203 --epochs 24 --topo-extra --wind-
 cv-multiscale-s42 | --model multiscale --seed 42 --epochs 24
 cv-fno-s42 | --model fno --seed 42 --epochs 24
 cv-convnext-s1234 | --model convnext --seed 1234 --epochs 24
+# 5.a familia AxialNet + regularización Same-Hour MixUp (anti-sobreajuste)
+cv-axial-s42 | --model axial --seed 42 --epochs 24
+cv-axial-s203 | --model axial --seed 203 --epochs 24
+cv-unet-mx-s42 | --model unet --seed 42 --epochs 24 --mixup-alpha 0.3 --mixup-p 0.5
+cv-unet-mx-s203 | --model unet --seed 203 --epochs 24 --mixup-alpha 0.3 --mixup-p 0.5
+cv-convnext-mx-s42 | --model convnext --seed 42 --epochs 24 --mixup-alpha 0.3 --mixup-p 0.5
+# Suite ganadora -z0 (ZeroZPhysBranch + gradientes aislados; +0.0086 a +0.0116 CV por familia)
+cv-unet-z0-s42 | --model unet --seed 42 --epochs 24 --stop-epoch 16 --zero-z
+cv-convnext-z0-s777 | --model convnext --seed 777 --epochs 24 --stop-epoch 18 --zero-z
+cv-cnxunet-z0-s203 | --model cnxunet --seed 203 --epochs 24 --stop-epoch 16 --zero-z
+cv-multiscale-z0-s777 | --model multiscale --seed 777 --epochs 24 --stop-epoch 18 --zero-z
+cv-axial-z0-s203 | --model axial --seed 203 --epochs 24 --stop-epoch 16 --zero-z
+cv-fno-z0-s42 | --model fno --seed 42 --epochs 24 --stop-epoch 16 --zero-z

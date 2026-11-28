@@ -30,14 +30,30 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from train_v7 import FNOBlock2D
-from train_v8 import DirectResConvNeXtV8, DirectResFNOV8, DirectResMultiScaleV8, DirectResUNetV8
+from daily_seq_model import DAILY_SEQ_CLASSES, predict_daily_seq_v8
+from mos_ridge import ResidualDualSVDMOS
+from seq_model import SEQ_CLASSES, predict_seq_v8
+from train_v7 import FNOBlock2D, predict_v7
+from zero_z import ZeroZStandaloneEnsemble
+from train_v8 import (
+    DirectResAxialNetV8,
+    DirectResCNXUNetV8,
+    DirectResConvNeXtV8,
+    DirectResFNOV8,
+    DirectResMultiScaleV8,
+    DirectResUNetV8,
+)
 
 ARCH_CLASSES = {
     "convnext": DirectResConvNeXtV8,
     "multiscale": DirectResMultiScaleV8,
     "unet": DirectResUNetV8,
     "fno": DirectResFNOV8,
+    "axial": DirectResAxialNetV8,
+    "cnxunet": DirectResCNXUNetV8,
+    "mos_ridge": ResidualDualSVDMOS,
+    **SEQ_CLASSES,
+    **DAILY_SEQ_CLASSES,
 }
 DEFAULT_FNO_MODES = (12, 8)  # el de DirectResFNOV8: capas (12,8),(12,8),(8,6)
 
@@ -47,18 +63,40 @@ SHARED_STAT_KEYS = ("mu_x", "sd_x", "mu_td", "sd_td", "mu_grad", "sd_grad", "ano
 
 def build_member_model(arch: str, grid, topo, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
                        w: int, dropout: float, fno_modes: Optional[Sequence[int]] = None,
-                       topo_extra: Optional[torch.Tensor] = None, wind_head: bool = False) -> nn.Module:
+                       topo_extra: Optional[torch.Tensor] = None, wind_head: bool = False,
+                       adaptive_anchor: bool = False, zero_z: bool = False,
+                       bc_anchor: bool = False, hour_film: bool = False,
+                       mos_rx: Optional[int] = None, mos_ry: Optional[int] = None) -> nn.Module:
     """
     Construye un miembro DirectRes*V8 (única definición; run_cv.build_model la usa).
     topo_extra : None (default) o tensor (K, 70, 35) de topo_extra.build_topo_extra_features -> se concatena
                  detrás de los 10 canales topo (run_cv --topo-extra; cambia formas del state_dict).
     wind_head  : cabeza de viento DeepWindHead (run_cv --wind-head; cambia el state_dict).
+    adaptive_anchor : ancla física con pesos de lag y escala GFS aprendibles (run_cv --adaptive-anchor).
+    zero_z     : rama física dedicada 00Z ZeroZPhysBranch (run_cv / run_cv_seq --zero-z).
+    bc_anchor  : ancla física Bias-Corrected GFS por hora UTC (run_cv / run_cv_seq --bc-anchor).
+    hour_film  : modulación afín FiLM condicionada por hora UTC (run_cv / run_cv_seq --hour-film).
     """
     if arch not in ARCH_CLASSES:
         raise ValueError(f"arquitectura desconocida {arch!r}; opciones {sorted(ARCH_CLASSES)}")
+    if arch == "mos_ridge":
+        return ResidualDualSVDMOS(
+            grid, topo, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
+            rx=int(mos_rx or w), ry=int(mos_ry or 128),
+        )
     if topo_extra is not None:
         topo = torch.cat([topo, topo_extra.to(device=topo.device, dtype=topo.dtype)], dim=0)
-    kw = {"wind_head": True} if wind_head else {}
+    kw = {}
+    if wind_head:
+        kw["wind_head"] = True
+    if adaptive_anchor:
+        kw["adaptive_anchor"] = True
+    if zero_z and arch not in DAILY_SEQ_CLASSES:
+        kw["zero_z"] = True
+    if bc_anchor and arch not in DAILY_SEQ_CLASSES:
+        kw["bc_anchor"] = True
+    if hour_film and arch not in DAILY_SEQ_CLASSES:
+        kw["hour_film"] = True
     model = ARCH_CLASSES[arch](grid, topo, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=w, dropout=dropout, **kw)
     if arch == "fno" and fno_modes is not None:
         m1, m2 = (int(x) for x in fno_modes)
@@ -96,6 +134,12 @@ def member_config_from_norm(norm: Dict[str, np.ndarray], name: str) -> Dict:
         # opciones de arquitectura (Fase 2.5); ausentes en refits antiguos => False
         "topo_extra": bool(_scalar(norm, "topo_extra", False)),
         "wind_head": bool(_scalar(norm, "wind_head", False)),
+        "adaptive_anchor": bool(_scalar(norm, "adaptive_anchor", False)),
+        "bc_anchor": bool(_scalar(norm, "bc_anchor", False)),
+        "hour_film": bool(_scalar(norm, "hour_film", False)),
+        "zero_z": bool(_scalar(norm, "zero_z", False)),
+        **({"seq_len": int(_scalar(norm, "seq_len", 16))} if arch in SEQ_CLASSES else {}),
+        **({"mos_rx": int(_scalar(norm, "mos_rx", 256)), "mos_ry": int(_scalar(norm, "mos_ry", 128))} if arch == "mos_ridge" else {}),
     }
 
 
@@ -171,7 +215,8 @@ class EnsembleVN(nn.Module):
     """N miembros DirectRes heterogéneos + pesos de mezcla por variable (N, 4), salida física (B, 70, 35, 4)."""
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
-                 members_config: List[Dict], blend_weights: np.ndarray, topo_extra: Optional[torch.Tensor] = None):
+                 members_config: List[Dict], blend_weights: np.ndarray, topo_extra: Optional[torch.Tensor] = None,
+                 zero_z_override_cfg: Optional[Dict] = None):
         super().__init__()
         bw = np.asarray(blend_weights, dtype=np.float32)
         n = len(members_config)
@@ -182,10 +227,26 @@ class EnsembleVN(nn.Module):
         self.members = nn.ModuleList([
             build_member_model(c["arch"], grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
                                w=int(c["width"]), dropout=0.0, fno_modes=c.get("fno_modes"),
-                               topo_extra=_member_topo_extra(c, topo_extra), wind_head=bool(c.get("wind_head", False)))
+                               topo_extra=_member_topo_extra(c, topo_extra), wind_head=bool(c.get("wind_head", False)),
+                               adaptive_anchor=bool(c.get("adaptive_anchor", False)),
+                               zero_z=bool(c.get("zero_z", False)),
+                               bc_anchor=bool(c.get("bc_anchor", False)),
+                               hour_film=bool(c.get("hour_film", False)),
+                               mos_rx=c.get("mos_rx"), mos_ry=c.get("mos_ry"))
             for c in members_config
         ])
         self.register_buffer("blend_weights", torch.tensor(bw, dtype=torch.float32))
+        self.zero_z_override_cfg = dict(zero_z_override_cfg) if zero_z_override_cfg else None
+        self.zero_z_alpha = float(zero_z_override_cfg.get("alpha", 1.0)) if zero_z_override_cfg else 0.0
+        if zero_z_override_cfg:
+            self.zero_z_override = ZeroZStandaloneEnsemble(
+                grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
+                n_members=int(zero_z_override_cfg.get("n_members", 3)),
+                w0=int(zero_z_override_cfg.get("w0", 24)),
+                dropout=0.0,
+            )
+        else:
+            self.zero_z_override = None
 
     def forward(self, w_norm, m24_norm, s24_norm, grad_norm, td_norm, h):
         out = None
@@ -195,7 +256,16 @@ class EnsembleVN(nn.Module):
             y = torch.cat([y[..., :1].clamp(0.0, 100.0), y[..., 1:]], dim=-1)
             term = self.blend_weights[i].view(1, 1, 1, 4) * y
             out = term if out is None else out + term
+        if self.zero_z_override is not None:
+            m0 = h == 0
+            if bool(m0.any()):
+                y0 = self.zero_z_override(w_norm[m0, 4], grad_norm[m0], td_norm[m0])
+                out = out.clone()
+                out[m0] = self.zero_z_alpha * y0 + (1.0 - self.zero_z_alpha) * out[m0]
         return out
+
+    def has_sequence_members(self) -> bool:
+        return any(getattr(m, "is_sequence_model", False) for m in self.members)
 
     def load_members(self, state_dicts: Sequence[Dict[str, torch.Tensor]]) -> None:
         """Carga estricta del state_dict de cada refit en su miembro."""
@@ -204,12 +274,22 @@ class EnsembleVN(nn.Module):
             dev = next(m.parameters()).device
             m.load_state_dict({k: v.float().to(dev) if v.is_floating_point() else v.to(dev) for k, v in sd.items()}, strict=True)
 
+    def load_zero_z_override(self, state_dict: Dict[str, torch.Tensor]) -> None:
+        assert self.zero_z_override is not None, "EnsembleVN no fue construido con zero_z_override_cfg"
+        dev = next(self.zero_z_override.parameters()).device
+        self.zero_z_override.load_state_dict(
+            {k: v.float().to(dev) if v.is_floating_point() else v.to(dev) for k, v in state_dict.items()},
+            strict=True,
+        )
+
 
 def build_ensemble_vn(static: Dict[str, np.ndarray], stats: Dict[str, np.ndarray], members_config: List[Dict],
-                      blend_weights: np.ndarray, device: str = "cpu") -> EnsembleVN:
+                      blend_weights: np.ndarray, device: str = "cpu",
+                      zero_z_override_cfg: Optional[Dict] = None) -> EnsembleVN:
     ctx = build_context(static, stats, device)
     return EnsembleVN(ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"], ctx["mu_x"], ctx["sd_x"],
-                      ctx["anom_sd"], members_config, blend_weights, topo_extra=ctx["topo_extra"]).to(device)
+                      ctx["anom_sd"], members_config, blend_weights, topo_extra=ctx["topo_extra"],
+                      zero_z_override_cfg=zero_z_override_cfg).to(device)
 
 
 def load_state_dict_float(path: Path, device: str = "cpu") -> Dict[str, torch.Tensor]:
@@ -221,6 +301,68 @@ def load_state_dict_float(path: Path, device: str = "cpu") -> Dict[str, torch.Te
     return {k: v.float() if v.is_floating_point() else v for k, v in sd.items()}
 
 
+def predict_ensemble_vn(
+    model: EnsembleVN,
+    Wn: np.ndarray,
+    Mn: np.ndarray,
+    Sn: np.ndarray,
+    Gn: np.ndarray,
+    Tn: np.ndarray,
+    h_all: np.ndarray,
+    times: Sequence[str],
+    out_idx: Optional[Sequence[int]] = None,
+    device: str = "cpu",
+    batch_size: int = 16,
+) -> np.ndarray:
+    """
+    Predice con EnsembleVN soportando mezcla de miembros 2D (hora-a-hora) y 2.5D (`sequnet`).
+    Los miembros `sequnet` corren por ventanas deslizantes sobre TODA la secuencia horaria `times`
+    y luego se recortan a `out_idx`; los miembros 2D corren directamente sobre `out_idx`.
+    """
+    idx = np.arange(len(Wn), dtype=np.int64) if out_idx is None else np.asarray(out_idx, dtype=np.int64)
+    if not model.has_sequence_members():
+        return predict_v7(model, Wn[idx], Mn[idx], Sn[idx], Gn[idx], Tn[idx], h_all[idx], device, bs=batch_size)
+
+    model.eval()
+    bw = model.blend_weights.detach().cpu().numpy()  # (N, 4)
+    acc = np.zeros((len(idx), 70, 35, 4), dtype=np.float64)
+    for i, (cfg, m) in enumerate(zip(model.members_config, model.members)):
+        if getattr(m, "is_daily_sequence", False):
+            y_full = predict_daily_seq_v8(m, Wn, Mn, Sn, Gn, Tn, h_all, times, device)
+            y_i = y_full[idx]
+        elif getattr(m, "is_sequence_model", False):
+            seq_len = int(cfg.get("seq_len", 16))
+            y_full = predict_seq_v8(
+                m, Wn, Mn, Sn, Gn, Tn, h_all, times, device,
+                seq_len=seq_len, stride=max(1, seq_len // 4),
+            )
+            y_i = y_full[idx]
+        else:
+            y_i = predict_v7(m, Wn[idx], Mn[idx], Sn[idx], Gn[idx], Tn[idx], h_all[idx], device, bs=batch_size)
+        y_i[..., 0] = np.clip(y_i[..., 0], 0.0, 100.0)
+        acc += y_i.astype(np.float64) * bw[i][None, None, None, :]
+    out = acc.astype(np.float32)
+    if getattr(model, "zero_z_override", None) is not None:
+        m0 = np.asarray(h_all)[idx] == 0
+        if bool(m0.any()):
+            idx0 = idx[m0]
+            with torch.no_grad():
+                y0_list = []
+                for s in range(0, len(idx0), batch_size):
+                    sl = idx0[s : s + batch_size]
+                    y0 = model.zero_z_override(
+                        torch.tensor(Wn[sl, 4], dtype=torch.float32, device=device),
+                        torch.tensor(Gn[sl], dtype=torch.float32, device=device),
+                        torch.tensor(Tn[sl], dtype=torch.float32, device=device),
+                    ).cpu().numpy()
+                    y0_list.append(y0)
+                y0_all = np.concatenate(y0_list, axis=0).astype(np.float32)
+            a = float(model.zero_z_alpha)
+            out[m0] = a * y0_all + (1.0 - a) * out[m0]
+    out[..., 0] = np.clip(out[..., 0], 0.0, 100.0)
+    return out
+
+
 def load_ensemble_vn(models_dir: Path, static: Dict[str, np.ndarray], device: str = "cpu"):
     """(modelo en eval, stats) desde <models_dir>/modelo.pt + norm_stats.npz (arch='ensemble_vn')."""
     models_dir = Path(models_dir)
@@ -228,7 +370,8 @@ def load_ensemble_vn(models_dir: Path, static: Dict[str, np.ndarray], device: st
     arch = str(stats["arch"])
     assert arch == "ensemble_vn", f"norm_stats.npz declara arch={arch!r}, se esperaba 'ensemble_vn'"
     cfg = json.loads(str(stats["members_config"]))
-    model = build_ensemble_vn(static, stats, cfg, stats["blend_weights"], device)
+    z0_cfg = json.loads(str(stats["zero_z_override_config"])) if "zero_z_override_config" in stats else None
+    model = build_ensemble_vn(static, stats, cfg, stats["blend_weights"], device, zero_z_override_cfg=z0_cfg)
     model.load_state_dict(load_state_dict_float(models_dir / "modelo.pt", device), strict=True)
     model.eval()
     return model, stats

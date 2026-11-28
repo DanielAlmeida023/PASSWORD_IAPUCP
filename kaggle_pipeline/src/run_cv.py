@@ -72,7 +72,14 @@ from train_v7 import (  # noqa: E402
     prepare_split_tensors,
     train_member_v7,
 )
-from train_v8 import DirectResConvNeXtV8, DirectResFNOV8, DirectResMultiScaleV8, DirectResUNetV8  # noqa: E402
+from train_v8 import (  # noqa: E402
+    DirectResAxialNetV8,
+    DirectResCNXUNetV8,
+    DirectResConvNeXtV8,
+    DirectResFNOV8,
+    DirectResMultiScaleV8,
+    DirectResUNetV8,
+)
 from topo_extra import build_topo_extra_features  # noqa: E402
 
 # Hiperparámetros por defecto = los de train_v8.main / notebook (EnsembleV8 actual)
@@ -81,6 +88,8 @@ MODEL_DEFAULTS: Dict[str, Dict] = {
     "multiscale": dict(cls=DirectResMultiScaleV8, w=96, dropout=0.18, lr=1.6e-3, wd=1.8e-2, noise=0.050, seed=102),
     "unet": dict(cls=DirectResUNetV8, w=64, dropout=0.14, lr=1.5e-3, wd=1.4e-2, noise=0.040, seed=203),
     "fno": dict(cls=DirectResFNOV8, w=32, dropout=0.18, lr=1.8e-3, wd=2.5e-2, noise=0.050, seed=304),
+    "axial": dict(cls=DirectResAxialNetV8, w=64, dropout=0.14, lr=1.5e-3, wd=1.5e-2, noise=0.040, seed=42),
+    "cnxunet": dict(cls=DirectResCNXUNetV8, w=64, dropout=0.14, lr=1.6e-3, wd=1.5e-2, noise=0.045, seed=42),
 }
 
 RECENCY_PRESETS: Dict[str, Optional[Dict[int, float]]] = {
@@ -111,13 +120,16 @@ def recency_sample_weights(times: np.ndarray, trn_mask: np.ndarray, month_map: O
 
 
 def build_model(name: str, d: Dict, dem_delta_km_t: torch.Tensor, w: int, dropout: float, fno_modes=None,
-                topo_extra_t: Optional[torch.Tensor] = None, wind_head: bool = False):
+                topo_extra_t: Optional[torch.Tensor] = None, wind_head: bool = False,
+                adaptive_anchor: bool = False, zero_z: bool = False,
+                bc_anchor: bool = False, hour_film: bool = False):
     # Definición única en ensemble_vn.build_member_model (la misma que usa EnsembleVN en la inferencia).
-    # OJO: fno_modes / topo_extra / wind_head cambian las formas del state_dict -> el ensamble debe
-    # construirse con la misma config (se guarda en norm_*.npz del refit).
+    # OJO: fno_modes / topo_extra / wind_head / adaptive_anchor / zero_z / bc_anchor / hour_film cambian el state_dict ->
+    # el ensamble debe construirse con la misma config (se guarda en norm_*.npz del refit).
     return build_member_model(name, d["grid_t"], d["topo_t"], d["lapse_delta_norm"], dem_delta_km_t,
                               d["mu_x_t"], d["sd_x_t"], d["anom_sd_t"], w=w, dropout=dropout, fno_modes=fno_modes,
-                              topo_extra=topo_extra_t, wind_head=wind_head)
+                              topo_extra=topo_extra_t, wind_head=wind_head, adaptive_anchor=adaptive_anchor,
+                              zero_z=zero_z, bc_anchor=bc_anchor, hour_film=hour_film)
 
 
 def topo_extra_tensor(args, st: Dict, device: str):
@@ -166,8 +178,19 @@ def _resolve_hparams(args) -> Dict:
         loss_w=[1.0, 1.0, args.loss_w_uv, args.loss_w_uv] if args.loss_w_uv != 1.0 else None,
         topo_extra=bool(args.topo_extra),
         wind_head=bool(args.wind_head),
+        adaptive_anchor=bool(args.adaptive_anchor),
+        zero_z=bool(args.zero_z),
+        bc_anchor=bool(args.bc_anchor),
+        hour_film=bool(args.hour_film),
+        mixup_alpha=float(args.mixup_alpha),
+        mixup_p=float(args.mixup_p),
         member=args.model + (f"-{args.tag}" if args.tag else "") + ("" if args.lags == "default" else f"-lag{args.lags}")
-        + ("-topox" if args.topo_extra else "") + ("-wh" if args.wind_head else ""),
+        + ("-topox" if args.topo_extra else "") + ("-wh" if args.wind_head else "")
+        + ("-aa" if args.adaptive_anchor else "")
+        + ("-bc" if args.bc_anchor else "")
+        + ("-hf" if args.hour_film else "")
+        + ("-z0" if args.zero_z else "")
+        + ("-mx" if args.mixup_alpha > 0 else ""),
     )
 
 
@@ -200,6 +223,11 @@ def _describe(args, hp, epochs) -> str:
         + f" lags={args.lags}"
         + (" topoExtra" if hp["topo_extra"] else "")
         + (" windHead" if hp["wind_head"] else "")
+        + (" adaptiveAnchor" if hp["adaptive_anchor"] else "")
+        + (" bcAnchor" if hp["bc_anchor"] else "")
+        + (" hourFiLM" if hp["hour_film"] else "")
+        + (" zeroZ" if hp["zero_z"] else "")
+        + (f" mixup={hp['mixup_alpha']}@{hp['mixup_p']}" if hp["mixup_alpha"] > 0 else "")
     )
 
 
@@ -215,7 +243,7 @@ def run(args) -> Dict:
     print(f"[run_cv] {member} seed={seed} | device={device} | folds={folds} | epochs={args.epochs} | "
           f"w={hp['w']} do={hp['dropout']} lr={hp['lr']} wd={hp['wd']} noise={hp['noise']} fno_modes={hp['fno_modes']} "
           f"loss_w={hp['loss_w']} recency={args.recency_weights} select_on_val={not args.no_val_selection} lags={args.lags} "
-          f"topo_extra={hp['topo_extra']} wind_head={hp['wind_head']} | out={out_dir}")
+          f"topo_extra={hp['topo_extra']} wind_head={hp['wind_head']} adaptive_anchor={hp['adaptive_anchor']} | out={out_dir}")
 
     Xtr, Ytr, ttr, st, _, _ = load_data(args)
     dem = st["dem"].astype(np.float32)
@@ -233,13 +261,15 @@ def run(args) -> Dict:
 
         seed_everything(seed)  # init de pesos reproducible por (modelo, seed)
         model = build_model(args.model, d, dem_delta_km_t, hp["w"], hp["dropout"], hp["fno_modes"],
-                            topo_extra_t, hp["wind_head"])
+                            topo_extra_t, hp["wind_head"], hp["adaptive_anchor"], hp["zero_z"],
+                            hp["bc_anchor"], hp["hour_film"])
         _, oof, _, best_ep, _, _ = train_member_v7(
             f"{member} s{seed} fold{k}", model, trn_mask, val_mask,
             d["Wn"], d["Mn"], d["Sn"], d["Gn"], d["Tn"], d["h_tr"], Ytr,
             sw, d["clim_rmse_trn_t"], d["clim_rmse_val"], device,
             epochs=args.epochs, batch_size=args.batch_size, lr=hp["lr"], weight_decay=hp["wd"], noise_std=hp["noise"],
             seed=seed, loss_weights=hp["loss_w"], select_on_val=not args.no_val_selection, stop_epoch=args.stop_epoch,
+            mixup_alpha=hp["mixup_alpha"], mixup_p=hp["mixup_p"],
         )
         assert not np.isnan(oof).any(), f"NaN en OOF {member} fold{k}"
         p = save_oof(oof, ttr[val_mask], member, seed, k, oof_dir)
@@ -310,7 +340,9 @@ def run_refit(args) -> Dict:
     sw = recency_sample_weights(ttr, trn_mask, hp["month_map"])
     topo_extra_t, topo_info = topo_extra_tensor(args, st, device)
     seed_everything(seed)
-    model = build_model(args.model, d, dem_delta_km_t, hp["w"], hp["dropout"], hp["fno_modes"], topo_extra_t, hp["wind_head"])
+    model = build_model(args.model, d, dem_delta_km_t, hp["w"], hp["dropout"], hp["fno_modes"],
+                        topo_extra_t, hp["wind_head"], hp["adaptive_anchor"], hp["zero_z"],
+                        hp["bc_anchor"], hp["hour_film"])
     t0 = time.time()
     state, _, _, _, _, _ = train_member_v7(
         f"REFIT {member} s{seed}", model, trn_mask, log_mask,
@@ -318,8 +350,11 @@ def run_refit(args) -> Dict:
         sw, d["clim_rmse_trn_t"], d["clim_rmse_val"], device,
         epochs=epochs, batch_size=args.batch_size, lr=hp["lr"], weight_decay=hp["wd"], noise_std=hp["noise"],
         seed=seed, loss_weights=hp["loss_w"], select_on_val=False, stop_epoch=args.stop_epoch,
+        mixup_alpha=hp["mixup_alpha"], mixup_p=hp["mixup_p"],
     )
-    model = build_model(args.model, d, dem_delta_km_t, hp["w"], 0.0, hp["fno_modes"], topo_extra_t, hp["wind_head"]).to(device)
+    model = build_model(args.model, d, dem_delta_km_t, hp["w"], 0.0, hp["fno_modes"],
+                        topo_extra_t, hp["wind_head"], hp["adaptive_anchor"], hp["zero_z"],
+                        hp["bc_anchor"], hp["hour_film"]).to(device)
     model.load_state_dict({k: v.to(device) for k, v in state.items()})
 
     # Features de test construidas SOLO con X de test (igual que el notebook) y normalizadas con stats del train
@@ -349,6 +384,8 @@ def run_refit(args) -> Dict:
         lag_window=np.array(LAG_SETS[args.lags]["window"]), lag_causal=np.array(LAG_SETS[args.lags]["causal"]),
         # opciones de arquitectura (ensemble_vn.member_config_from_norm; ausentes => False)
         topo_extra=np.array(hp["topo_extra"]), wind_head=np.array(hp["wind_head"]),
+        adaptive_anchor=np.array(hp["adaptive_anchor"]), zero_z=np.array(hp["zero_z"]),
+        bc_anchor=np.array(hp["bc_anchor"]), hour_film=np.array(hp["hour_film"]),
         **({"valley_axis_deg": np.array(topo_info["bearing_deg"], np.float32)} if topo_info else {}),
     )
     print(f"[refit] listo en {time.time() - t0:.1f}s -> {p_pred}, {p_model}")
@@ -403,6 +440,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="+9 canales topo del DEM (TPI k=21, curvatura, aspecto k5, ejes del valle) [sufijo -topox]")
     p.add_argument("--wind-head", action="store_true",
                    help="cabeza de viento U,V más profunda (2 conv 3x3 dilatadas residuales) [sufijo -wh]")
+    p.add_argument("--adaptive-anchor", action="store_true",
+                   help="ancla física con pesos softmax de lags + escala GFS->WRF aprendible (+40 params) [sufijo -aa]")
+    p.add_argument("--zero-z", action="store_true",
+                   help="rama física dedicada 00Z ZeroZPhysBranch (sin contaminación 01Z..23Z) [sufijo -z0]")
+    p.add_argument("--bc-anchor", action="store_true",
+                   help="ancla física Bias-Corrected GFS por hora UTC (init estricta en train) [sufijo -bc]")
+    p.add_argument("--hour-film", action="store_true",
+                   help="modulación afín FiLM condicionada por hora UTC (Embedding 24) [sufijo -hf]")
+    p.add_argument("--mixup-alpha", type=float, default=0.0,
+                   help="Same-Hour MixUp Beta(alpha, alpha) en train (0 = apagado; p. ej. 0.3) [sufijo -mx]")
+    p.add_argument("--mixup-p", type=float, default=0.5,
+                   help="probabilidad de aplicar Same-Hour MixUp por muestra (cuando --mixup-alpha > 0)")
     p.add_argument("--tag", default="", help="sufijo del miembro en nombres de archivos (p. ej. m86)")
     p.add_argument("--id-exp", default=None)
     p.add_argument("--descripcion", default=None)
