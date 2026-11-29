@@ -56,7 +56,7 @@ from metrics import VARS  # noqa: E402
 from oof_io import load_pred_test  # noqa: E402
 from paths import DATA_DIR, MODELS_DIR, ROOT_DIR, data_file  # noqa: E402
 from train import extract_hour_utc  # noqa: E402
-from train_v7 import LAG_SETS, build_v7_temporal_and_spatial_features, predict_v7  # noqa: E402
+from train_v7 import get_lag_config, build_v7_temporal_and_spatial_features, predict_v7  # noqa: E402
 
 FP16_THRESHOLD_MB = 95.0
 
@@ -195,7 +195,7 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
     sd, dtype, mb32 = state_dict_for_disk(model, fp16_threshold_mb)
     p_model, p_stats = out_dir / "modelo.pt", out_dir / "norm_stats.npz"
     torch.save(sd, p_model)
-    lag_cfg = LAG_SETS[lag_set]
+    lag_cfg = get_lag_config(lag_set)
     extra_stats = {"zero_z_override_config": np.array(json.dumps(z0_cfg))} if z0_cfg else {}
     np.savez_compressed(
         p_stats,

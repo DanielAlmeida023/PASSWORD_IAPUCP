@@ -26,10 +26,9 @@ Requisitos: **Python 3.12**, **Node.js 18+** (probado con Node 24), Git. No se n
 
 **Paso 1 — Clonar e instalar dependencias**
 
-<!-- TODO EQUIPO: reemplazar <URL_DEL_REPO> por la URL pública del repositorio en GitHub -->
-
 ```bash
-git clone <URL_DEL_REPO> && cd <carpeta_del_repo>   # TODO EQUIPO: poner la URL pública real
+git clone --branch plan-ataque https://github.com/DanielAlmeida023/PASSWORD_IAPUCP.git
+cd PASSWORD_IAPUCP
 pip install -r requirements.txt
 cd product_app/frontend && npm install && cd ../..
 ```
@@ -63,8 +62,6 @@ cd product_app/frontend && npm run dev
 Abre **http://localhost:3000**. Comprobación rápida: `http://localhost:8000/api/health` responde JSON y `http://localhost:8000/docs` muestra la API.
 
 > **Sin internet:** si Open-Meteo no responde, el backend usa la última descarga guardada (`product_app/backend/data/gfs_fallback_cache.npz`) y la interfaz lo indica con “SIN CONEXIÓN · usando caché GFS”. Los dos casos históricos de julio 2024 ya vienen en caché (`product_app/backend/data/gfs_hist/`).
-
-<!-- TODO EQUIPO: docker-compose.yml no monta data/ y la imagen del backend no copia data/static.npz, así que hoy el contenedor responde 503. Agregar el volumen `./data:/workspace/data:ro` al servicio backend antes de anunciar `docker compose up --build` como opción. -->
 
 **Alternativa mínima por línea de comandos** (el ejemplo oficial adaptado a nuestro modelo):
 

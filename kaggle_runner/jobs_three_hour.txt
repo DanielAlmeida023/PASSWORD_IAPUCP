@@ -1,0 +1,9 @@
+# Comparación pareada sobre los mismos tres folds temporales. Ejecutar con scheduler.py.
+cv-3h-base-s42 | --model unet --lags three_hour --seed 42 --epochs 24
+cv-3h-topo-s42 | --model unet --lags three_hour --seed 42 --epochs 24 --topo-extra
+cv-3h-wind-s42 | --model unet --lags three_hour --seed 42 --epochs 24 --wind-head
+cv-3h-both-s42 | --model unet --lags three_hour --seed 42 --epochs 24 --topo-extra --wind-head
+cv-3h-base-s203 | --model unet --lags three_hour --seed 203 --epochs 24
+cv-3h-topo-s203 | --model unet --lags three_hour --seed 203 --epochs 24 --topo-extra
+cv-3h-wind-s203 | --model unet --lags three_hour --seed 203 --epochs 24 --wind-head
+cv-3h-both-s203 | --model unet --lags three_hour --seed 203 --epochs 24 --topo-extra --wind-head

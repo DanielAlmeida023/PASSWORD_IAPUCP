@@ -105,6 +105,59 @@ def test_lag_set_invariants():
         build_v7_temporal_and_spatial_features(*_gappy_sequence(), lag_set="nope")
 
 
+def test_three_hour_uses_only_documented_hours_even_across_gaps():
+    X, t = _gappy_sequence()
+    hours = pd.to_datetime(t, format="%Y%m%d%H").values.astype("datetime64[h]").astype(int)
+    full = build_v7_temporal_and_spatial_features(X, t, lag_set="three_hour")
+    lags = train_v7.get_lag_config("three_hour")["lags"]
+    assert set(lags) == {-2, -1, 0} and lags[4] == 0
+    for i in (0, 1, 8, 11, 41, 42, 71, 101):
+        allowed = (hours >= hours[i] - 2) & (hours <= hours[i])
+        cropped = build_v7_temporal_and_spatial_features(X[allowed], t[allowed], lag_set="three_hour")
+        for a, b in zip(full, cropped):
+            np.testing.assert_array_equal(a[i], b[-1])
+        for slot, lag in enumerate(lags):
+            indices = np.flatnonzero(hours == hours[i] + lag)
+            np.testing.assert_array_equal(full[0][i, slot], X[indices[0] if len(indices) else i])
+        np.testing.assert_array_equal(full[1][i], X[allowed].mean(axis=0))
+        np.testing.assert_array_equal(full[2][i], X[allowed].std(axis=0))
+
+
+def test_three_hour_refit_export_and_product(tmp_path, monkeypatch):
+    import export_ensemble
+    import run_cv
+    from synthetic_data import hourly_times, make_dataset, make_static
+
+    monkeypatch.syspath_prepend(str(ROOT / "app"))
+    import inti_inference as ii
+
+    static = make_static(seed=12)
+    np.savez(tmp_path / "static.npz", **static)
+    train_times = hourly_times("2024061500", "2024061723")
+    X, Y = make_dataset(train_times)
+    np.savez(tmp_path / "train.npz", X=X, Y=Y, times=train_times)
+    times = hourly_times("2024070200", "2024070211")
+    X, _ = make_dataset(times, seed=1)
+    np.savez(tmp_path / "test.npz", X=X, times=times)
+    run_cv.main(["--model", "unet", "--width", "16", "--seed", "42", "--topo-extra", "--wind-head",
+                 "--lags", "three_hour", "--refit", "--smoke", "--smoke-real", "--no-registro",
+                 "--data-dir", str(tmp_path), "--out-dir", str(tmp_path)])
+
+    model_dir = tmp_path / "models"
+    result = export_ensemble.export(["unet-lagthree_hour-topox-wh_42"], "uniform", tmp_path / "refit",
+                                    model_dir, sub_dir=tmp_path / "subs", data_dir=tmp_path, device="cpu")
+    assert max(result["diff"].values()) < 0.05
+    monkeypatch.setenv("INTI_MODELS_DIR", str(model_dir))
+    ii.reset_runner()
+    try:
+        assert ii.configured_lag_set() == "three_hour"
+        full = ii.predict_sequence(X, times, static, out_idx=[6])
+        cropped = ii.predict_sequence(X[4:7], times[4:7], static, out_idx=[2])
+        np.testing.assert_allclose(full, cropped, rtol=0, atol=1e-5)
+    finally:
+        ii.reset_runner()
+
+
 def test_past_is_causal_truncation_invariant():
     """Las features de la hora k no cambian si se borra todo el GFS posterior a k (huecos incluidos)."""
     X, t = _gappy_sequence()

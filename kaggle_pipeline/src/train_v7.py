@@ -64,10 +64,19 @@ for _cfg in LAG_SETS.values():  # invariantes de las arquitecturas (índices fij
         assert max(_cfg["lags"]) <= 0 and _cfg["window"][1] <= 0
 
 
+# Los modelos directos tienen nueve canales temporales fijos y leen t en el índice 4.
+# Repetimos cada una de las tres horas por igual para reutilizar estas arquitecturas.
+# Los modelos secuenciales leen varias ventanas y tienen su propio límite temporal.
+DIRECT_LAG_SETS = {
+    **LAG_SETS,
+    "three_hour": {"lags": (-2, -2, -1, -1, 0, 0, -1, -2, 0), "window": (-2, 0), "causal": True},
+}
+
+
 def get_lag_config(lag_set: str = "default") -> Dict:
-    if lag_set not in LAG_SETS:
-        raise ValueError(f"lag_set desconocido {lag_set!r}; opciones: {sorted(LAG_SETS)}")
-    return LAG_SETS[lag_set]
+    if lag_set not in DIRECT_LAG_SETS:
+        raise ValueError(f"lag_set desconocido {lag_set!r}; opciones: {sorted(DIRECT_LAG_SETS)}")
+    return DIRECT_LAG_SETS[lag_set]
 
 
 def build_v7_temporal_and_spatial_features(
@@ -97,7 +106,8 @@ def build_v7_temporal_and_spatial_features(
         for j, lag in enumerate(lags):
             target_h = int(cur_h + lag)
             idx = pos.get(target_h, None)
-            if idx is None:
+            # En la ventana oficial, una hora ausente se rellena con X[t].
+            if idx is None and lag_set != "three_hour":
                 for delta in (1, -1, 2, -2, 3, -3):
                     if causal and target_h + delta > cur_h:
                         continue

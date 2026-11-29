@@ -20,9 +20,9 @@ Arquitecturas soportadas (clave `arch` de norm_stats.npz):
   - 'ensemble_v8' : EnsembleV8 de 4 miembros (envío histórico 0.49844), por compatibilidad.
 Carpeta de pesos: `models/` o la variable de entorno INTI_MODELS_DIR (tests con modelos temporales).
 
-Variante de lags: `models/norm_stats.npz` puede declarar `lag_set` ("default" | "past", ver
-`train_v7.LAG_SETS`; lo escribe `run_cv.py --refit --lags ...`). Si no lo declara se usa "default"
-(lags ±24 h, comportamiento histórico). Con "past" el modelo solo lee GFS de horas <= t.
+Variante de lags: `models/norm_stats.npz` puede declarar `lag_set` (ver
+`train_v7.get_lag_config`; lo escribe `run_cv.py --refit --lags ...`). Si no lo declara se usa "default"
+(lags ±24 h, comportamiento histórico). Los modelos directos con "three_hour" usan t−2, t−1 y t.
 """
 from __future__ import annotations
 

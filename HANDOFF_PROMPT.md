@@ -8,7 +8,19 @@
 Eres el líder técnico del equipo **PASSWORD** en la Hackathon IA PUCP 2026 (Kaggle `hackathon-ia-pucp-2026`).
 Objetivo: **subir al puesto 1 del leaderboard privado** y **entregar todo lo obligatorio antes del martes 8 dic 23:59 (hora Lima)**, sin romper nada que ya funciona. Trabaja con autonomía, usa subagentes especializados en paralelo cuando las tareas no se pisen, y verifica todo con números antes de afirmar.
 
+## Avance local del 29 de noviembre
+
+Para los experimentos nuevos de viento, usa `run_cv.py --lags three_hour` con U-Net.
+Cada predicción usa el GFS de t−2, t−1 y t. La media y la desviación se calculan sobre las horas disponibles de esa ventana.
+Los nueve canales temporales de la red reutilizan esas tres horas. Si falta una hora, su canal recibe el valor de t.
+La comparación usa dos semillas (42 y 203) y cuatro configuraciones por semilla (base, relieve, cabeza de viento y ambas).
+Para correr esta comparación tras sincronizar el código con Kaggle, ejecuta `python kaggle_runner/scheduler.py kaggle_runner/jobs_three_hour.txt` desde la raíz. Compara cada variante con la base de la misma semilla y ventana en los tres folds, incluyendo los resultados de U y V.
+El paquete de artefactos del 26 contiene vn4 y vn6. El registro del 28 conserva los resultados de vn18. Sigue pendiente confirmar con la organización el alcance de las ventanas extendidas.
+
+En vn6 se verificaron los 776 tensores de los seis miembros contra sus archivos de refit y los pesos de mezcla contra los de la exportación. Al reconstruir el CSV con sus predicciones archivadas en float16, las diferencias absolutas máximas en las 646.800 filas fueron 0.028 para RH, 0.007 K para T y 0.003 m/s para U y V. La inferencia desde los datos originales de Kaggle queda pendiente.
+
 ## 0. Arranque (haz esto primero)
+
 1. Repo: `https://github.com/DanielAlmeida023/PASSWORD_IAPUCP`, rama **`plan-ataque`** (`git fetch && git checkout plan-ataque`). Lee completos: `README.md`, `HANDOFF_PROMPT.md` (este archivo), `kaggle_pipeline/experiments/registro.csv`, y los docstrings de `kaggle_pipeline/src/{run_cv,cv,metrics,blend,ensemble_vn,export_ensemble}.py`, `kaggle_runner/{launch,scheduler}.py`, `app/inti_inference.py`.
 2. Data oficial: `pip install kaggle`, token en `~/.kaggle/kaggle.json` (lo pone el humano, nunca lo escribas tú), aceptar reglas en la web, `kaggle competitions download -c hackathon-ia-pucp-2026 -p data && unzip` → `data/{train,test,static}.npz, sample_submission.csv`.
 3. Artefactos de experimentos (no están en git): el equipo te pasa `artefactos_password.zip` (Drive/WhatsApp). Descomprímelo en la raíz del repo; crea `kaggle_pipeline/experiments/oof/` (predicciones OOF por miembro y fold), `kaggle_pipeline/experiments/refit/` (modelos refit 100 % + pred_test) y `models_candidates/vn4/`. Si no llega, se regeneran con los comandos de §4 (≈ 15–25 min por job en Kaggle T4).

@@ -66,7 +66,7 @@ from registro import append_registro, git_commit_short  # noqa: E402
 from seed import seed_everything  # noqa: E402
 from train import smooth_2d  # noqa: E402
 from train_v7 import (  # noqa: E402
-    LAG_SETS,
+    DIRECT_LAG_SETS,
     build_v7_temporal_and_spatial_features,
     predict_v7,
     prepare_split_tensors,
@@ -309,7 +309,7 @@ def run(args) -> Dict:
                                                                        "select_on_val": not args.no_val_selection},
         "folds": {str(k): r for k, r in fold_res.items()}, "cv_media": cv_media, "skill_media": skill_media,
         "fold_weights": FOLD_WEIGHTS, "smoke": bool(args.smoke),
-        "lags": {"lag_set": args.lags, **{k: list(v) if isinstance(v, tuple) else v for k, v in LAG_SETS[args.lags].items()}},
+        "lags": {"lag_set": args.lags, **{k: list(v) if isinstance(v, tuple) else v for k, v in DIRECT_LAG_SETS[args.lags].items()}},
     }
     oof_dir.mkdir(parents=True, exist_ok=True)
     with open(oof_dir / f"oof_{member}_{seed}_summary.json", "w", encoding="utf-8") as f:
@@ -398,8 +398,8 @@ def run_refit(args) -> Dict:
         arch=np.array(args.model), width=np.array(hp["w"]), epochs=np.array(epochs),
         fno_modes=np.array(hp["fno_modes"] or (12, 8)),
         # config de lags: la inferencia (app/inti_inference.py) la lee; ausente => "default"
-        lag_set=np.array(args.lags), lags=np.array(LAG_SETS[args.lags]["lags"]),
-        lag_window=np.array(LAG_SETS[args.lags]["window"]), lag_causal=np.array(LAG_SETS[args.lags]["causal"]),
+        lag_set=np.array(args.lags), lags=np.array(DIRECT_LAG_SETS[args.lags]["lags"]),
+        lag_window=np.array(DIRECT_LAG_SETS[args.lags]["window"]), lag_causal=np.array(DIRECT_LAG_SETS[args.lags]["causal"]),
         # opciones de arquitectura (ensemble_vn.member_config_from_norm; ausentes => False)
         topo_extra=np.array(hp["topo_extra"]), wind_head=np.array(hp["wind_head"]),
         adaptive_anchor=np.array(hp["adaptive_anchor"]), zero_z=np.array(hp["zero_z"]),
@@ -455,8 +455,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="especialista por grupo de variables: all | uv (solo U,V) | rht (solo RH,T) [sufijo -uv/-rht]")
     p.add_argument("--recency-weights", default="v8", help="v8 | plan | uniform | '2:0.4,3:0.4,4:0.6,5:0.8,6:1.0'")
     p.add_argument("--no-val-selection", action="store_true", help="CV: no elegir época con val (OOF honesto, última época EMA)")
-    p.add_argument("--lags", choices=sorted(LAG_SETS), default="default",
-                   help="default = lags ±24 h + M24/S24 [t-12,t+12]; past = causal (solo GFS <= t), M24/S24 [t-24,t]")
+    p.add_argument("--lags", choices=sorted(DIRECT_LAG_SETS), default="default",
+                   help="default = ±24 h; past = hasta 24 h anteriores; three_hour = solo t-2, t-1 y t")
     p.add_argument("--topo-extra", action="store_true",
                    help="+9 canales topo del DEM (TPI k=21, curvatura, aspecto k5, ejes del valle) [sufijo -topox]")
     p.add_argument("--wind-head", action="store_true",
