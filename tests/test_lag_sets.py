@@ -140,13 +140,15 @@ def test_three_hour_refit_export_and_product(tmp_path, monkeypatch):
     X, _ = make_dataset(times, seed=1)
     np.savez(tmp_path / "test.npz", X=X, times=times)
     run_cv.main(["--model", "unet", "--width", "16", "--seed", "42", "--topo-extra", "--wind-head",
+                 "--phys-extra", "--var-focus", "uv",
                  "--lags", "three_hour", "--refit", "--smoke", "--smoke-real", "--no-registro",
                  "--data-dir", str(tmp_path), "--out-dir", str(tmp_path)])
 
     model_dir = tmp_path / "models"
-    result = export_ensemble.export(["unet-lagthree_hour-topox-wh_42"], "uniform", tmp_path / "refit",
+    result = export_ensemble.export(["unet-lagthree_hour-topox-wh-px-uv_42"], "uniform", tmp_path / "refit",
                                     model_dir, sub_dir=tmp_path / "subs", data_dir=tmp_path, device="cpu")
     assert max(result["diff"].values()) < 0.05
+    assert result["members_config"][0]["phys_extra"]
     monkeypatch.setenv("INTI_MODELS_DIR", str(model_dir))
     ii.reset_runner()
     try:

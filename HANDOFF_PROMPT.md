@@ -15,7 +15,9 @@ Cada predicción usa el GFS de t−2, t−1 y t. La media y la desviación se ca
 Los nueve canales temporales de la red reutilizan esas tres horas. Si falta una hora, su canal recibe el valor de t.
 La comparación usa dos semillas (42 y 203) y cuatro configuraciones por semilla (base, relieve, cabeza de viento y ambas).
 Para correr esta comparación tras sincronizar el código con Kaggle, ejecuta `python kaggle_runner/scheduler.py kaggle_runner/jobs_three_hour.txt` desde la raíz. Compara cada variante con la base de la misma semilla y ventana en los tres folds, incluyendo los resultados de U y V.
-El paquete de artefactos del 26 contiene vn4 y vn6. El registro del 28 conserva los resultados de vn18. Sigue pendiente confirmar con la organización el alcance de las ventanas extendidas.
+El paquete de artefactos del 26 contiene vn4 y vn6. El mejor resultado registrado es vn22_eof_z0h, con 0.4221 en CV temporal y 0.51042 en el leaderboard público. Su CSV y sus pesos se gestionan fuera del repositorio. Sigue pendiente confirmar con la organización el alcance de las ventanas extendidas.
+
+El exportador exige el mismo `lag_set` y la misma normalización para todos los miembros de un ensamble. Para evaluar las variantes de Daniel con la ventana de tres horas, entrena los miembros directos con `--lags three_hour` y compáralos antes de seleccionar el ensamble.
 
 En vn6 se verificaron los 776 tensores de los seis miembros contra sus archivos de refit y los pesos de mezcla contra los de la exportación. Al reconstruir el CSV con sus predicciones archivadas en float16, las diferencias absolutas máximas en las 646.800 filas fueron 0.028 para RH, 0.007 K para T y 0.003 m/s para U y V. La inferencia desde los datos originales de Kaggle queda pendiente.
 
