@@ -122,14 +122,14 @@ def recency_sample_weights(times: np.ndarray, trn_mask: np.ndarray, month_map: O
 def build_model(name: str, d: Dict, dem_delta_km_t: torch.Tensor, w: int, dropout: float, fno_modes=None,
                 topo_extra_t: Optional[torch.Tensor] = None, wind_head: bool = False,
                 adaptive_anchor: bool = False, zero_z: bool = False,
-                bc_anchor: bool = False, hour_film: bool = False):
+                bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
     # Definición única en ensemble_vn.build_member_model (la misma que usa EnsembleVN en la inferencia).
-    # OJO: fno_modes / topo_extra / wind_head / adaptive_anchor / zero_z / bc_anchor / hour_film cambian el state_dict ->
+    # OJO: fno_modes / topo_extra / wind_head / adaptive_anchor / zero_z / bc_anchor / hour_film / phys_extra cambian el state_dict ->
     # el ensamble debe construirse con la misma config (se guarda en norm_*.npz del refit).
     return build_member_model(name, d["grid_t"], d["topo_t"], d["lapse_delta_norm"], dem_delta_km_t,
                               d["mu_x_t"], d["sd_x_t"], d["anom_sd_t"], w=w, dropout=dropout, fno_modes=fno_modes,
                               topo_extra=topo_extra_t, wind_head=wind_head, adaptive_anchor=adaptive_anchor,
-                              zero_z=zero_z, bc_anchor=bc_anchor, hour_film=hour_film)
+                              zero_z=zero_z, bc_anchor=bc_anchor, hour_film=hour_film, phys_extra=phys_extra)
 
 
 def topo_extra_tensor(args, st: Dict, device: str):
@@ -166,6 +166,18 @@ def load_data(args, need_test: bool = False):
 
 def _resolve_hparams(args) -> Dict:
     dflt = MODEL_DEFAULTS[args.model]
+    var_focus = getattr(args, "var_focus", "all")
+    if var_focus != "all" and args.loss_w_uv != 1.0:
+        raise ValueError("No combinar --var-focus con --loss-w-uv")
+    if var_focus == "uv":
+        loss_w = [0.0, 0.0, 0.5, 0.5]
+        select_w = [0.0, 0.0, 0.5, 0.5]
+    elif var_focus == "rht":
+        loss_w = [0.5, 0.5, 0.0, 0.0]
+        select_w = [0.5, 0.5, 0.0, 0.0]
+    else:
+        loss_w = [1.0, 1.0, args.loss_w_uv, args.loss_w_uv] if args.loss_w_uv != 1.0 else None
+        select_w = None
     return dict(
         seed=dflt["seed"] if args.seed is None else args.seed,
         w=args.width or dflt["w"],
@@ -175,22 +187,27 @@ def _resolve_hparams(args) -> Dict:
         noise=dflt["noise"] if args.noise_std is None else args.noise_std,
         fno_modes=tuple(int(x) for x in args.fno_modes.split(",")) if args.fno_modes else None,
         month_map=parse_recency(args.recency_weights),
-        loss_w=[1.0, 1.0, args.loss_w_uv, args.loss_w_uv] if args.loss_w_uv != 1.0 else None,
+        loss_w=loss_w,
+        select_w=select_w,
+        var_focus=var_focus,
         topo_extra=bool(args.topo_extra),
         wind_head=bool(args.wind_head),
         adaptive_anchor=bool(args.adaptive_anchor),
         zero_z=bool(args.zero_z),
         bc_anchor=bool(args.bc_anchor),
         hour_film=bool(args.hour_film),
+        phys_extra=bool(args.phys_extra),
         mixup_alpha=float(args.mixup_alpha),
         mixup_p=float(args.mixup_p),
         member=args.model + (f"-{args.tag}" if args.tag else "") + ("" if args.lags == "default" else f"-lag{args.lags}")
         + ("-topox" if args.topo_extra else "") + ("-wh" if args.wind_head else "")
         + ("-aa" if args.adaptive_anchor else "")
+        + ("-px" if args.phys_extra else "")
         + ("-bc" if args.bc_anchor else "")
         + ("-hf" if args.hour_film else "")
         + ("-z0" if args.zero_z else "")
-        + ("-mx" if args.mixup_alpha > 0 else ""),
+        + ("-mx" if args.mixup_alpha > 0 else "")
+        + ("" if var_focus == "all" else f"-{var_focus}"),
     )
 
 
@@ -224,6 +241,7 @@ def _describe(args, hp, epochs) -> str:
         + (" topoExtra" if hp["topo_extra"] else "")
         + (" windHead" if hp["wind_head"] else "")
         + (" adaptiveAnchor" if hp["adaptive_anchor"] else "")
+        + (" physExtra" if hp["phys_extra"] else "")
         + (" bcAnchor" if hp["bc_anchor"] else "")
         + (" hourFiLM" if hp["hour_film"] else "")
         + (" zeroZ" if hp["zero_z"] else "")
@@ -262,14 +280,14 @@ def run(args) -> Dict:
         seed_everything(seed)  # init de pesos reproducible por (modelo, seed)
         model = build_model(args.model, d, dem_delta_km_t, hp["w"], hp["dropout"], hp["fno_modes"],
                             topo_extra_t, hp["wind_head"], hp["adaptive_anchor"], hp["zero_z"],
-                            hp["bc_anchor"], hp["hour_film"])
+                            hp["bc_anchor"], hp["hour_film"], hp["phys_extra"])
         _, oof, _, best_ep, _, _ = train_member_v7(
             f"{member} s{seed} fold{k}", model, trn_mask, val_mask,
             d["Wn"], d["Mn"], d["Sn"], d["Gn"], d["Tn"], d["h_tr"], Ytr,
             sw, d["clim_rmse_trn_t"], d["clim_rmse_val"], device,
             epochs=args.epochs, batch_size=args.batch_size, lr=hp["lr"], weight_decay=hp["wd"], noise_std=hp["noise"],
             seed=seed, loss_weights=hp["loss_w"], select_on_val=not args.no_val_selection, stop_epoch=args.stop_epoch,
-            mixup_alpha=hp["mixup_alpha"], mixup_p=hp["mixup_p"],
+            mixup_alpha=hp["mixup_alpha"], mixup_p=hp["mixup_p"], select_weights=hp["select_w"],
         )
         assert not np.isnan(oof).any(), f"NaN en OOF {member} fold{k}"
         p = save_oof(oof, ttr[val_mask], member, seed, k, oof_dir)
@@ -342,7 +360,7 @@ def run_refit(args) -> Dict:
     seed_everything(seed)
     model = build_model(args.model, d, dem_delta_km_t, hp["w"], hp["dropout"], hp["fno_modes"],
                         topo_extra_t, hp["wind_head"], hp["adaptive_anchor"], hp["zero_z"],
-                        hp["bc_anchor"], hp["hour_film"])
+                        hp["bc_anchor"], hp["hour_film"], hp["phys_extra"])
     t0 = time.time()
     state, _, _, _, _, _ = train_member_v7(
         f"REFIT {member} s{seed}", model, trn_mask, log_mask,
@@ -354,7 +372,7 @@ def run_refit(args) -> Dict:
     )
     model = build_model(args.model, d, dem_delta_km_t, hp["w"], 0.0, hp["fno_modes"],
                         topo_extra_t, hp["wind_head"], hp["adaptive_anchor"], hp["zero_z"],
-                        hp["bc_anchor"], hp["hour_film"]).to(device)
+                        hp["bc_anchor"], hp["hour_film"], hp["phys_extra"]).to(device)
     model.load_state_dict({k: v.to(device) for k, v in state.items()})
 
     # Features de test construidas SOLO con X de test (igual que el notebook) y normalizadas con stats del train
@@ -386,6 +404,7 @@ def run_refit(args) -> Dict:
         topo_extra=np.array(hp["topo_extra"]), wind_head=np.array(hp["wind_head"]),
         adaptive_anchor=np.array(hp["adaptive_anchor"]), zero_z=np.array(hp["zero_z"]),
         bc_anchor=np.array(hp["bc_anchor"]), hour_film=np.array(hp["hour_film"]),
+        phys_extra=np.array(hp["phys_extra"]),
         **({"valley_axis_deg": np.array(topo_info["bearing_deg"], np.float32)} if topo_info else {}),
     )
     print(f"[refit] listo en {time.time() - t0:.1f}s -> {p_pred}, {p_model}")
@@ -432,6 +451,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--noise-std", type=float, default=None)
     p.add_argument("--fno-modes", default=None, help="'m1,m2' para las capas FNO (solo --model fno), p. ej. 8,6")
     p.add_argument("--loss-w-uv", type=float, default=1.0, help="peso relativo de U y V en la pérdida (RH=T=1)")
+    p.add_argument("--var-focus", choices=("all", "uv", "rht"), default="all",
+                   help="especialista por grupo de variables: all | uv (solo U,V) | rht (solo RH,T) [sufijo -uv/-rht]")
     p.add_argument("--recency-weights", default="v8", help="v8 | plan | uniform | '2:0.4,3:0.4,4:0.6,5:0.8,6:1.0'")
     p.add_argument("--no-val-selection", action="store_true", help="CV: no elegir época con val (OOF honesto, última época EMA)")
     p.add_argument("--lags", choices=sorted(LAG_SETS), default="default",
@@ -442,6 +463,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="cabeza de viento U,V más profunda (2 conv 3x3 dilatadas residuales) [sufijo -wh]")
     p.add_argument("--adaptive-anchor", action="store_true",
                    help="ancla física con pesos softmax de lags + escala GFS->WRF aprendible (+40 params) [sufijo -aa]")
+    p.add_argument("--phys-extra", action="store_true",
+                   help="+canales físicos reales (wspd t±3, e_v, T-Td, div, vort, oro físico, 12h) [sufijo -px]")
     p.add_argument("--zero-z", action="store_true",
                    help="rama física dedicada 00Z ZeroZPhysBranch (sin contaminación 01Z..23Z) [sufijo -z0]")
     p.add_argument("--bc-anchor", action="store_true",

@@ -234,6 +234,61 @@ class HourFiLM(nn.Module):
         return x * (1.0 + gamma) + beta
 
 
+def build_phys_extra_gfs(w_norm: torch.Tensor, mu_x: torch.Tensor, sd_x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """+9 canales físicos en 17x13 (wspd real t-3/t/t+3, e_v, T-Td, div, vort, armónicos 12h)."""
+    B, _, H, W, _ = w_norm.shape
+    wspd3 = []
+    for idx in (2, 4, 6):
+        wp = w_norm[:, idx] * sd_x + mu_x
+        wspd3.append(torch.sqrt(wp[..., 2] ** 2 + wp[..., 3] ** 2 + 1e-6) / 5.0)
+    wspd_ch = torch.stack(wspd3, dim=1)  # (B, 3, 17, 13)
+
+    xt_phys = w_norm[:, 4] * sd_x + mu_x
+    tc = torch.clamp(xt_phys[..., 1:2] - 273.15, -60.0, 60.0)
+    rhc = torch.clamp(xt_phys[..., 0:1], 1.0, 100.0)
+    e_v = ((rhc / 100.0) * 6.112 * torch.exp((17.67 * tc) / (tc + 243.5)) / 10.0).permute(0, 3, 1, 2)
+    gamma = torch.log(rhc / 100.0) + (17.625 * tc) / (243.04 + tc)
+    td_c = torch.clamp((243.04 * gamma) / (17.625 - gamma), -60.0, 40.0)
+    depr = ((tc - td_c) / 10.0).permute(0, 3, 1, 2)
+
+    u = xt_phys[..., 2:3].permute(0, 3, 1, 2)
+    v = xt_phys[..., 3:4].permute(0, 3, 1, 2)
+    up = F.pad(u, (1, 1, 1, 1), mode="replicate")
+    vp = F.pad(v, (1, 1, 1, 1), mode="replicate")
+    du_dx = (up[:, :, 1:-1, 2:] - up[:, :, 1:-1, :-2]) * 0.5
+    dv_dx = (vp[:, :, 1:-1, 2:] - vp[:, :, 1:-1, :-2]) * 0.5
+    du_dy = -(up[:, :, 2:, 1:-1] - up[:, :, :-2, 1:-1]) * 0.5
+    dv_dy = -(vp[:, :, 2:, 1:-1] - vp[:, :, :-2, 1:-1]) * 0.5
+    div_ch = (du_dx + dv_dy) / 5.0
+    vort_ch = (dv_dx - du_dy) / 5.0
+
+    ang2 = (4.0 * np.pi / 24.0) * h.to(dtype=w_norm.dtype)
+    h12 = torch.stack([torch.sin(ang2), torch.cos(ang2)], dim=1)[..., None, None].expand(B, 2, H, W)
+    return torch.cat([wspd_ch, e_v, depr, div_ch, vort_ch, h12], dim=1)
+
+
+def build_phys_extra_highres(
+    xt_norm: torch.Tensor,
+    mu_x: torch.Tensor,
+    sd_x: torch.Tensor,
+    grid: torch.Tensor,
+    topo_b: torch.Tensor,
+    h: torch.Tensor,
+) -> torch.Tensor:
+    """+4 canales físicos en 70x35 (forzamiento orográfico real barlovento/transversal y armónicos 12h)."""
+    B, _, H, W = topo_b.shape
+    xt_phys = xt_norm * sd_x + mu_x
+    uv_phys = F.grid_sample(
+        xt_phys[..., 2:4].permute(0, 3, 1, 2), grid.expand(B, -1, -1, -1), mode="bilinear", align_corners=True
+    )
+    u_p, v_p = uv_phys[:, 0:1], uv_phys[:, 1:2]
+    dy_n, dx_n = topo_b[:, 1:2], topo_b[:, 2:3]
+    oro_p = torch.cat([(u_p * dx_n + v_p * dy_n) / 5.0, (u_p * dy_n - v_p * dx_n) / 5.0], dim=1)
+    ang2 = (4.0 * np.pi / 24.0) * h.to(dtype=xt_norm.dtype)
+    h12 = torch.stack([torch.sin(ang2), torch.cos(ang2)], dim=1)[..., None, None].expand(B, 2, H, W)
+    return torch.cat([oro_p, h12], dim=1)
+
+
 def _fuse_highres_v8(
     f_low: torch.Tensor,
     xt: torch.Tensor,
@@ -355,6 +410,7 @@ class _DirectResBaseV8(nn.Module):
         zero_z: bool = False,
         bc_anchor: bool = False,
         hour_film: bool = False,
+        phys_extra: bool = False,
     ):
         super().__init__()
         # n_topo = 10 (train.build_topographic_features) o 10 + extra (topo_extra.py, run_cv --topo-extra):
@@ -366,6 +422,9 @@ class _DirectResBaseV8(nn.Module):
         self.zero_z = bool(zero_z)
         self.bc_anchor = bool(bc_anchor)
         self.hour_film = bool(hour_film)
+        self.phys_extra = bool(phys_extra)
+        self.gfs_in_ch = 98 + (9 if self.phys_extra else 0)
+        self.hi_extra_ch = 4 if self.phys_extra else 0
         self.register_buffer("topo", topo_features[None])
         self.register_buffer("lapse_delta", lapse_delta_norm[None, None])
         self.register_buffer("dem_delta_km_2d", dem_delta_km)
@@ -379,8 +438,8 @@ class _DirectResBaseV8(nn.Module):
         else:
             self.anchor = DirectPhysicalAnchor(grid, dem_delta_km, mu_x, sd_x, anom_sd)
         if self.hour_film:
-            self.hour_film_gfs = HourFiLM(24, 98)
-            self.hour_film_hi = HourFiLM(24, 37 + self.n_topo)
+            self.hour_film_gfs = HourFiLM(24, self.gfs_in_ch)
+            self.hour_film_hi = HourFiLM(24, 37 + self.n_topo + self.hi_extra_ch)
         if self.zero_z:
             self.branch_00z = ZeroZPhysBranch(
                 grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
@@ -408,7 +467,10 @@ class _DirectResBaseV8(nn.Module):
     def _encode_inputs(self, w_norm, m24_norm, s24_norm, grad_norm, td_norm, h):
         gfs_in, xt, h_vec = _assemble_v7_gfs_tensor(w_norm, m24_norm, s24_norm, grad_norm, td_norm, h.float())
         t_mix = self.temporal_mixer(w_norm)
-        gfs_full = torch.cat([gfs_in, t_mix], dim=1)  # 74 + 24 = 98 canales
+        parts = [gfs_in, t_mix]
+        if getattr(self, "phys_extra", False):
+            parts.append(build_phys_extra_gfs(w_norm, self.anchor.mu_x, self.anchor.sd_x, h))
+        gfs_full = torch.cat(parts, dim=1)  # 98 (+ 9 si phys_extra) canales
         if self.hour_film:
             gfs_full = self.hour_film_gfs(gfs_full, h)
         return gfs_full, xt, h_vec
@@ -419,6 +481,10 @@ class _DirectResBaseV8(nn.Module):
             self.anchor.grid, self.topo, self.lapse_delta, self.dem_delta_km_2d,
             self.anchor.mu_x, self.anchor.sd_x, self.learned_static,
         )
+        if getattr(self, "phys_extra", False):
+            h_idx = torch.remainder(torch.round(torch.atan2(h_vec[:, 0], h_vec[:, 1]) * (12.0 / np.pi)), 24).long()
+            hi_ex = build_phys_extra_highres(xt, self.anchor.mu_x, self.anchor.sd_x, self.anchor.grid, topo_b, h_idx)
+            fused = torch.cat([fused, hi_ex], dim=1)
         if self.hour_film:
             h_idx = torch.remainder(torch.round(torch.atan2(h_vec[:, 0], h_vec[:, 1]) * (12.0 / np.pi)), 24).long()
             w_ch = f_low.shape[1]
@@ -431,16 +497,16 @@ class DirectResConvNeXtV8(_DirectResBaseV8):
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=84, dropout=0.15,
                  wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
-                 bc_anchor: bool = False, hour_film: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+                 bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film, phys_extra)
         self.gfs_stem = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1),
             nn.GroupNorm(1, w),
             nn.GELU(),
             ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
             ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
         )
-        self.highres_stem = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo, w, 1), nn.GroupNorm(1, w), nn.GELU())
+        self.highres_stem = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 1), nn.GroupNorm(1, w), nn.GELU())
         self.cross_attn = GFS2WRFCrossAttention(high_ch=w, gfs_ch=w, d_attn=64, num_heads=4)
         self.blocks = nn.Sequential(
             ConvNeXtBlock2D(w, 7, 1, 3, dropout),
@@ -469,16 +535,16 @@ class DirectResMultiScaleV8(_DirectResBaseV8):
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=96, dropout=0.18,
                  wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
-                 bc_anchor: bool = False, hour_film: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+                 bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film, phys_extra)
         self.gfs_stem = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1),
             nn.GroupNorm(1, w),
             nn.GELU(),
             MultiScaleBlock2D(w, dilation=1, expand=2, dropout=dropout * 0.5),
             MultiScaleBlock2D(w, dilation=1, expand=2, dropout=dropout * 0.5),
         )
-        self.highres_stem = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo, w, 1), nn.GroupNorm(1, w), nn.GELU())
+        self.highres_stem = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 1), nn.GroupNorm(1, w), nn.GELU())
         self.cross_attn = GFS2WRFCrossAttention(high_ch=w, gfs_ch=w, d_attn=64, num_heads=4)
         self.blocks = nn.Sequential(
             MultiScaleBlock2D(w, dilation=1, expand=3, dropout=dropout),
@@ -506,17 +572,17 @@ class DirectResUNetV8(_DirectResBaseV8):
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=64, dropout=0.14,
                  wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
-                 bc_anchor: bool = False, hour_film: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+                 bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film, phys_extra)
         self.gfs_enc = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1, bias=False),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1, bias=False),
             nn.GroupNorm(8, w),
             nn.GELU(),
             CompactResBlock(w, dropout=dropout * 0.5),
             CompactResBlock(w, dropout=dropout * 0.5),
         )
         self.enc1 = nn.Sequential(
-            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1, bias=False), nn.GroupNorm(8, w), nn.GELU(), CompactResBlock(w, dropout)
+            nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 3, padding=1, bias=False), nn.GroupNorm(8, w), nn.GELU(), CompactResBlock(w, dropout)
         )
         self.enc2 = nn.Sequential(
             nn.Conv2d(w, w * 2, 3, stride=2, padding=1, bias=False), nn.GroupNorm(8, w * 2), nn.GELU(), CompactResBlock(w * 2, dropout)
@@ -554,15 +620,15 @@ class DirectResFNOV8(_DirectResBaseV8):
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=32, dropout=0.18,
                  wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
-                 bc_anchor: bool = False, hour_film: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+                 bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film, phys_extra)
         self.gfs_stem = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1, bias=False),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1, bias=False),
             nn.GroupNorm(8, w),
             nn.GELU(),
             FNOBlock2D(w, modes1=5, modes2=4, dropout=dropout * 0.5),
         )
-        self.lift = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo, w, 1, bias=False), nn.GroupNorm(8, w), nn.GELU())
+        self.lift = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 1, bias=False), nn.GroupNorm(8, w), nn.GELU())
         self.cross_attn = GFS2WRFCrossAttention(high_ch=w, gfs_ch=w, d_attn=32, num_heads=4)
         self.fno_layers = nn.Sequential(
             FNOBlock2D(w, 12, 8, dropout),
@@ -624,18 +690,18 @@ class DirectResAxialNetV8(_DirectResBaseV8):
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=64, dropout=0.14,
                  wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
-                 bc_anchor: bool = False, hour_film: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+                 bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film, phys_extra)
         groups = 8 if w % 8 == 0 else 4
         self.gfs_stem = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1, bias=False),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1, bias=False),
             nn.GroupNorm(groups, w),
             nn.GELU(),
             CompactResBlock(w, dropout=dropout * 0.5),
             CompactResBlock(w, dropout=dropout * 0.5),
         )
         self.stem_hi = nn.Sequential(
-            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1, bias=False),
+            nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 3, padding=1, bias=False),
             nn.GroupNorm(groups, w),
             nn.GELU(),
             CompactResBlock(w, dropout=dropout * 0.5),
@@ -675,17 +741,17 @@ class DirectResCNXUNetV8(_DirectResBaseV8):
 
     def __init__(self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=64, dropout=0.14,
                  wind_head: bool = False, adaptive_anchor: bool = False, zero_z: bool = False,
-                 bc_anchor: bool = False, hour_film: bool = False):
-        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film)
+                 bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False):
+        super().__init__(grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, dropout, wind_head, adaptive_anchor, zero_z, bc_anchor, hour_film, phys_extra)
         self.gfs_enc = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1),
             nn.GroupNorm(1, w),
             nn.GELU(),
             ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
             ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
         )
         self.enc1 = nn.Sequential(
-            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1),
+            nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 3, padding=1),
             nn.GroupNorm(1, w),
             nn.GELU(),
             ConvNeXtBlock2D(w, 7, 1, 3, dropout),

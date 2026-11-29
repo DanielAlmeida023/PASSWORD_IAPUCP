@@ -120,9 +120,19 @@ def train_seq_member(
     seed: int = 42,
     select_on_val: bool = True,
     stop_epoch: int = 0,
+    loss_weights=None,
+    select_weights=None,
 ) -> Tuple[Dict[str, torch.Tensor], np.ndarray, float, int, Dict, Dict]:
     seed_everything(seed)
     model = model.to(device)
+    lw_t = None
+    if loss_weights is not None:
+        lw_t = torch.tensor(np.asarray(loss_weights, dtype=np.float32), device=device)
+        lw_t = lw_t / lw_t.sum()
+    sw_sel = None
+    if select_weights is not None:
+        arr = np.asarray(select_weights, dtype=np.float64)
+        sw_sel = arr / arr.sum()
     if bool(getattr(model, "bc_anchor", False)):
         itr0 = np.where(trn_mask)[0]
         model.anchor.init_from_train(
@@ -211,17 +221,19 @@ def train_seq_member(
 
             y_pred = model(xb, mb, sb, gb, tb, hb)
             if use_zero_z:
-                skill_loss = compute_decoupled_skill_loss(y_pred, yb, wb, hb, clim_rmse_trn_t, w00z=w00z)
+                skill_loss = compute_decoupled_skill_loss(y_pred, yb, wb, hb, clim_rmse_trn_t, w00z=w00z, lw_t=lw_t)
             else:
                 err_sq = ((y_pred - yb) ** 2).mean(dim=(2, 3))
                 w_mse = (err_sq * wb[..., None]).sum(dim=(0, 1)) / (wb.sum() + 1e-8)
-                skill_loss = (torch.sqrt(w_mse + 1e-6) / clim_rmse_trn_t).mean()
+                st_t = torch.sqrt(w_mse + 1e-6) / clim_rmse_trn_t
+                skill_loss = st_t.mean() if lw_t is None else (st_t * lw_t).sum()
 
             if tdiff_w > 0.0 and y_pred.shape[1] > 1:
                 dy_pred = y_pred[:, 1:] - y_pred[:, :-1]
                 dy_true = yb[:, 1:] - yb[:, :-1]
                 d_mse = ((dy_pred - dy_true) ** 2).mean(dim=(0, 1, 2, 3))
-                skill_loss = skill_loss + tdiff_w * (torch.sqrt(d_mse + 1e-6) / clim_rmse_trn_t).mean()
+                dt_t = torch.sqrt(d_mse + 1e-6) / clim_rmse_trn_t
+                skill_loss = skill_loss + tdiff_w * (dt_t.mean() if lw_t is None else (dt_t * lw_t).sum())
 
             optimizer.zero_grad()
             skill_loss.backward()
@@ -250,6 +262,8 @@ def train_seq_member(
             device, seq_len=eff_seq, stride=eval_stride,
         )
         sc_live, rmse_live, skill_live = evaluate_skill_score(vp_live, Ytr[val_idx], clim_rmse_val)
+        if sw_sel is not None:
+            sc_live = float(sum(skill_live[v] * float(w) for v, w in zip(VARS, sw_sel)))
         sc_ema, rmse_ema, skill_ema = -1e9, {}, {}
         if ep >= 5:
             vp_ema = predict_seq_v8(
@@ -257,6 +271,8 @@ def train_seq_member(
                 device, seq_len=eff_seq, stride=eval_stride,
             )
             sc_ema, rmse_ema, skill_ema = evaluate_skill_score(vp_ema, Ytr[val_idx], clim_rmse_val)
+            if sw_sel is not None:
+                sc_ema = float(sum(skill_ema[v] * float(w) for v, w in zip(VARS, sw_sel)))
 
         if sc_ema >= sc_live:
             sc_ep, rmse_ep, skill_ep, src_ep, cand = sc_ema, rmse_ema, skill_ema, "EMA", ema_model
@@ -304,22 +320,38 @@ def _resolve_seq_hp(args) -> Dict:
     lr = args.lr or dflt["lr"]
     wd = args.wd or dflt["wd"]
     noise = dflt["noise"] if args.noise_std is None else args.noise_std
+    var_focus = getattr(args, "var_focus", "all")
+    if var_focus == "uv":
+        loss_w = [0.0, 0.0, 0.5, 0.5]
+        select_w = [0.0, 0.0, 0.5, 0.5]
+    elif var_focus == "rht":
+        loss_w = [0.5, 0.5, 0.0, 0.0]
+        select_w = [0.5, 0.5, 0.0, 0.0]
+    else:
+        loss_w = None
+        select_w = None
     member = (
         args.model
         + (f"-{args.tag}" if args.tag else "")
         + ("" if args.lags == "default" else f"-lag{args.lags}")
         + ("-aa" if args.adaptive_anchor else "")
+        + ("-px" if args.phys_extra else "")
         + ("-bc" if args.bc_anchor else "")
         + ("-hf" if args.hour_film else "")
         + ("-z0" if args.zero_z else "")
+        + ("" if var_focus == "all" else f"-{var_focus}")
     )
     return dict(
         seed=seed, w=w, dropout=dropout, lr=lr, wd=wd, noise=noise,
         month_map=parse_recency(args.recency_weights),
         adaptive_anchor=bool(args.adaptive_anchor),
+        phys_extra=bool(args.phys_extra),
         bc_anchor=bool(args.bc_anchor),
         hour_film=bool(args.hour_film),
         zero_z=bool(args.zero_z),
+        loss_w=loss_w,
+        select_w=select_w,
+        var_focus=var_focus,
         member=member,
     )
 
@@ -363,7 +395,7 @@ def run(args) -> Dict:
             d["grid_t"], d["topo_t"], d["lapse_delta_norm"], dem_delta_km_t,
             d["mu_x_t"], d["sd_x_t"], d["anom_sd_t"],
             w=hp["w"], dropout=hp["dropout"], adaptive_anchor=hp["adaptive_anchor"], zero_z=hp["zero_z"],
-            bc_anchor=hp["bc_anchor"], hour_film=hp["hour_film"],
+            bc_anchor=hp["bc_anchor"], hour_film=hp["hour_film"], phys_extra=hp["phys_extra"],
         )
         _, oof, _, best_ep, _, _ = train_seq_member(
             f"{member} s{seed} fold{k}", model, trn_mask, val_mask, ttr,
@@ -373,6 +405,7 @@ def run(args) -> Dict:
             batch_seqs=args.batch_seqs, lr=hp["lr"], weight_decay=hp["wd"],
             noise_std=hp["noise"], tdiff_w=args.tdiff_w, w00z=args.w00z, seed=seed,
             select_on_val=not args.no_val_selection, stop_epoch=args.stop_epoch,
+            loss_weights=hp["loss_w"], select_weights=hp["select_w"],
         )
         assert not np.isnan(oof).any(), f"NaN en OOF {member} fold{k}"
         p = save_oof(oof, ttr[val_mask], member, seed, k, oof_dir)
@@ -447,7 +480,7 @@ def run_refit(args) -> Dict:
         d["grid_t"], d["topo_t"], d["lapse_delta_norm"], dem_delta_km_t,
         d["mu_x_t"], d["sd_x_t"], d["anom_sd_t"],
         w=hp["w"], dropout=hp["dropout"], adaptive_anchor=hp["adaptive_anchor"], zero_z=hp["zero_z"],
-        bc_anchor=hp["bc_anchor"], hour_film=hp["hour_film"],
+        bc_anchor=hp["bc_anchor"], hour_film=hp["hour_film"], phys_extra=hp["phys_extra"],
     )
     t0 = time.time()
     state, _, _, _, _, _ = train_seq_member(
@@ -458,13 +491,14 @@ def run_refit(args) -> Dict:
         batch_seqs=args.batch_seqs, lr=hp["lr"], weight_decay=hp["wd"],
         noise_std=hp["noise"], tdiff_w=args.tdiff_w, w00z=args.w00z, seed=seed,
         select_on_val=False, stop_epoch=args.stop_epoch,
+        loss_weights=hp["loss_w"], select_weights=hp["select_w"],
     )
 
     model = cls(
         d["grid_t"], d["topo_t"], d["lapse_delta_norm"], dem_delta_km_t,
         d["mu_x_t"], d["sd_x_t"], d["anom_sd_t"],
         w=hp["w"], dropout=0.0, adaptive_anchor=hp["adaptive_anchor"], zero_z=hp["zero_z"],
-        bc_anchor=hp["bc_anchor"], hour_film=hp["hour_film"],
+        bc_anchor=hp["bc_anchor"], hour_film=hp["hour_film"], phys_extra=hp["phys_extra"],
     ).to(device)
     model.load_state_dict({k: v.to(device) for k, v in state.items()})
 
@@ -494,6 +528,7 @@ def run_refit(args) -> Dict:
         lag_window=np.array(LAG_SETS[args.lags]["window"]), lag_causal=np.array(LAG_SETS[args.lags]["causal"]),
         topo_extra=np.array(False), wind_head=np.array(False),
         adaptive_anchor=np.array(hp["adaptive_anchor"]),
+        phys_extra=np.array(hp["phys_extra"]),
         bc_anchor=np.array(hp["bc_anchor"]),
         hour_film=np.array(hp["hour_film"]),
         zero_z=np.array(hp["zero_z"]),
@@ -543,9 +578,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tdiff-w", type=float, default=0.0)
     p.add_argument("--w00z", type=float, default=0.125)
     p.add_argument("--adaptive-anchor", action="store_true")
+    p.add_argument("--phys-extra", action="store_true", help="+canales físicos reales [sufijo -px]")
     p.add_argument("--bc-anchor", action="store_true", help="ancla física Bias-Corrected GFS por hora UTC [sufijo -bc]")
     p.add_argument("--hour-film", action="store_true", help="modulación FiLM por hora UTC [sufijo -hf]")
     p.add_argument("--zero-z", action="store_true", help="activa rama física dedicada 00Z (ZeroZPhysBranch) [sufijo -z0]")
+    p.add_argument("--var-focus", choices=("all", "uv", "rht"), default="all",
+                   help="especialista por grupo de variables: all | uv | rht [sufijo -uv/-rht]")
     p.add_argument("--recency-weights", default="v8")
     p.add_argument("--no-val-selection", action="store_true")
     p.add_argument("--lags", choices=sorted(LAG_SETS), default="default")

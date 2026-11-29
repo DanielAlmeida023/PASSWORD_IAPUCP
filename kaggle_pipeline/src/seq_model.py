@@ -125,21 +125,21 @@ class DirectResSeqUNetV8(_SeqBaseV8):
         self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
         w: int = 64, dropout: float = 0.14, wind_head: bool = False,
         adaptive_anchor: bool = False, zero_z: bool = False,
-        bc_anchor: bool = False, hour_film: bool = False,
+        bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False,
     ):
         super().__init__(
             grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
             dropout=dropout, wind_head=wind_head, adaptive_anchor=adaptive_anchor, zero_z=zero_z,
-            bc_anchor=bc_anchor, hour_film=hour_film,
+            bc_anchor=bc_anchor, hour_film=hour_film, phys_extra=phys_extra,
         )
         g1 = 8 if w % 8 == 0 else 4
         g2 = 8 if (w * 2) % 8 == 0 else 4
         self.gfs_enc = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1, bias=False), nn.GroupNorm(g1, w), nn.GELU(),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1, bias=False), nn.GroupNorm(g1, w), nn.GELU(),
             CompactResBlock(w, dropout=dropout * 0.5), CompactResBlock(w, dropout=dropout * 0.5),
         )
         self.enc1 = nn.Sequential(
-            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1, bias=False), nn.GroupNorm(g1, w), nn.GELU(),
+            nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 3, padding=1, bias=False), nn.GroupNorm(g1, w), nn.GELU(),
             CompactResBlock(w, dropout),
         )
         self.enc2 = nn.Sequential(
@@ -212,19 +212,19 @@ class DirectResSeqCNXUNetV8(_SeqBaseV8):
         self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
         w: int = 64, dropout: float = 0.14, wind_head: bool = False,
         adaptive_anchor: bool = False, zero_z: bool = False,
-        bc_anchor: bool = False, hour_film: bool = False,
+        bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False,
     ):
         super().__init__(
             grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
             dropout=dropout, wind_head=wind_head, adaptive_anchor=adaptive_anchor, zero_z=zero_z,
-            bc_anchor=bc_anchor, hour_film=hour_film,
+            bc_anchor=bc_anchor, hour_film=hour_film, phys_extra=phys_extra,
         )
         self.gfs_enc = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1), nn.GroupNorm(1, w), nn.GELU(),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1), nn.GroupNorm(1, w), nn.GELU(),
             ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5), ConvNeXtBlock2D(w, 5, 1, 2, dropout * 0.5),
         )
         self.enc1 = nn.Sequential(
-            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1), nn.GroupNorm(1, w), nn.GELU(),
+            nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 3, padding=1), nn.GroupNorm(1, w), nn.GELU(),
             ConvNeXtBlock2D(w, 7, 1, 3, dropout), ConvNeXtBlock2D(w, 7, 2, 3, dropout),
         )
         self.enc2 = nn.Sequential(
@@ -297,20 +297,20 @@ class DirectResSeqAxialV8(_SeqBaseV8):
         self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
         w: int = 64, dropout: float = 0.14, wind_head: bool = False,
         adaptive_anchor: bool = False, zero_z: bool = False,
-        bc_anchor: bool = False, hour_film: bool = False,
+        bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False,
     ):
         super().__init__(
             grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
             dropout=dropout, wind_head=wind_head, adaptive_anchor=adaptive_anchor, zero_z=zero_z,
-            bc_anchor=bc_anchor, hour_film=hour_film,
+            bc_anchor=bc_anchor, hour_film=hour_film, phys_extra=phys_extra,
         )
         g = 8 if w % 8 == 0 else 4
         self.gfs_stem = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU(),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU(),
             CompactResBlock(w, dropout=dropout * 0.5), CompactResBlock(w, dropout=dropout * 0.5),
         )
         self.stem_hi = nn.Sequential(
-            nn.Conv2d(w + 37 + self.n_topo, w, 3, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU(),
+            nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 3, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU(),
             CompactResBlock(w, dropout=dropout * 0.5),
         )
         self.down = nn.Sequential(nn.Conv2d(w, w, 3, stride=2, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU())
@@ -371,19 +371,19 @@ class DirectResSeqFNOV8(_SeqBaseV8):
         self, grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
         w: int = 32, dropout: float = 0.16, wind_head: bool = False,
         adaptive_anchor: bool = False, zero_z: bool = False,
-        bc_anchor: bool = False, hour_film: bool = False,
+        bc_anchor: bool = False, hour_film: bool = False, phys_extra: bool = False,
     ):
         super().__init__(
             grid, topo_features, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
             dropout=dropout, wind_head=wind_head, adaptive_anchor=adaptive_anchor, zero_z=zero_z,
-            bc_anchor=bc_anchor, hour_film=hour_film,
+            bc_anchor=bc_anchor, hour_film=hour_film, phys_extra=phys_extra,
         )
         g = 8 if w % 8 == 0 else 4
         self.gfs_stem = nn.Sequential(
-            nn.Conv2d(98, w, 3, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU(),
+            nn.Conv2d(self.gfs_in_ch, w, 3, padding=1, bias=False), nn.GroupNorm(g, w), nn.GELU(),
             FNOBlock2D(w, modes1=5, modes2=4, dropout=dropout * 0.5),
         )
-        self.lift = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo, w, 1, bias=False), nn.GroupNorm(g, w), nn.GELU())
+        self.lift = nn.Sequential(nn.Conv2d(w + 37 + self.n_topo + self.hi_extra_ch, w, 1, bias=False), nn.GroupNorm(g, w), nn.GELU())
         self.cross_attn = GFS2WRFCrossAttention(high_ch=w, gfs_ch=w, d_attn=32, num_heads=4)
         self.fno1 = FNOBlock2D(w, 12, 8, dropout)
         self.t1 = TemporalResBlock1D(w, k=5, dropout=dropout)

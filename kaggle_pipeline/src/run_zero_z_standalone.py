@@ -117,11 +117,17 @@ def _build_and_train_ensemble(
     lr: float,
     wd: float,
     noise_std: float,
+    use_ridge: bool = False,
+    ridge_rx: int = 80,
+    ridge_ry: int = 80,
+    ridge_lam: float = 1200.0,
+    ridge_weight: float = 0.65,
 ) -> ZeroZStandaloneEnsemble:
     ens = ZeroZStandaloneEnsemble(
         d["grid_t"], d["topo_t"], d["lapse_delta_norm"], dem_delta_km_t,
         d["mu_x_t"], d["sd_x_t"], d["anom_sd_t"],
         n_members=len(seeds), w0=w0, dropout=0.0,
+        use_ridge=use_ridge, ridge_rx=ridge_rx, ridge_ry=ridge_ry, ridge_weight=ridge_weight,
     ).to(device)
     for idx, sd in enumerate(seeds):
         br = _train_single_branch(
@@ -129,6 +135,15 @@ def _build_and_train_ensemble(
             w0=w0, dropout=dropout, epochs=epochs, batch_size=batch_size, lr=lr, wd=wd, noise_std=noise_std,
         )
         ens.branches[idx].load_state_dict(br.state_dict(), strict=True)
+    if use_ridge and ens.ridge_branch is not None:
+        ens.ridge_branch.fit_closed_form(
+            torch.tensor(d["Wn"][m0_tr, 4], dtype=torch.float32),
+            torch.tensor(d["Gn"][m0_tr], dtype=torch.float32),
+            torch.tensor(d["Tn"][m0_tr], dtype=torch.float32),
+            torch.tensor(Ytr[m0_tr], dtype=torch.float32),
+            weights=torch.tensor(sw[m0_tr], dtype=torch.float32),
+            lam=ridge_lam,
+        )
     ens.eval()
     return ens
 
@@ -161,6 +176,7 @@ def run(args) -> Dict:
     folds = [int(k) for k in args.folds.split(",")]
 
     fold_scores = {}
+    member_name = args.tag or ("zeroz_hybrid" if args.with_ridge else "zeroz_standalone")
     for k in folds:
         t0 = time.time()
         trn_mask, val_mask = fold_masks(ttr, k)
@@ -171,20 +187,22 @@ def run(args) -> Dict:
             d, dem_delta_km_t, Ytr, sw, m0_tr, seeds, device,
             w0=args.w0, dropout=args.dropout, epochs=args.epochs,
             batch_size=args.batch_size, lr=args.lr, wd=args.wd, noise_std=args.noise_std,
+            use_ridge=args.with_ridge, ridge_rx=args.ridge_rx, ridge_ry=args.ridge_ry,
+            ridge_lam=args.ridge_lam, ridge_weight=args.ridge_weight,
         )
         val_idx = np.where(val_mask)[0]
         pred_val = _predict_00z_module(ens, d["Wn"][val_idx], d["Gn"][val_idx], d["Tn"][val_idx], device)
-        save_oof(pred_val, ttr[val_idx], "zeroz_standalone", seeds[0], k, oof_dir)
+        save_oof(pred_val, ttr[val_idx], member_name, seeds[0], k, oof_dir)
         sc = score_with_clim(pred_val, Ytr[val_idx], ttr[val_idx], d["clim_trn"], hours=(0,))
         fold_scores[k] = sc["score"]
         print(
-            f"[zeroz_standalone] fold{k}: 00Z_skill={sc['score']:.4f} | "
+            f"[{member_name}] fold{k}: 00Z_skill={sc['score']:.4f} | "
             + " ".join(f"{v}={sc['skill'][v]:.3f}" for v in VARS)
             + f" | {time.time() - t0:.1f}s"
         )
     cv_00z = cv_media_ponderada(fold_scores)
-    print(f"[zeroz_standalone] 00Z cv_media={cv_00z:.4f} | seeds={seeds}")
-    return {"cv_00z": cv_00z, "folds": fold_scores, "seeds": seeds}
+    print(f"[{member_name}] 00Z cv_media={cv_00z:.4f} | seeds={seeds}")
+    return {"cv_00z": cv_00z, "folds": fold_scores, "seeds": seeds, "member": member_name}
 
 
 def run_refit(args) -> Dict:
@@ -193,6 +211,7 @@ def run_refit(args) -> Dict:
     out_dir = Path(args.out_dir)
     refit_dir = out_dir / "refit"
     refit_dir.mkdir(parents=True, exist_ok=True)
+    member_name = args.tag or ("zeroz_hybrid" if args.with_ridge else "zeroz_standalone")
 
     Xtr, Ytr, ttr, st, Xte, tte = load_data(args, need_test=True)
     trn_mask = np.ones(len(ttr), dtype=bool)
@@ -209,17 +228,19 @@ def run_refit(args) -> Dict:
         d, dem_delta_km_t, Ytr, sw, m0_tr, seeds, device,
         w0=args.w0, dropout=args.dropout, epochs=args.epochs,
         batch_size=args.batch_size, lr=args.lr, wd=args.wd, noise_std=args.noise_std,
+        use_ridge=args.with_ridge, ridge_rx=args.ridge_rx, ridge_ry=args.ridge_ry,
+        ridge_lam=args.ridge_lam, ridge_weight=args.ridge_weight,
     )
     W, M24, S24, GRAD, TD = build_v7_temporal_and_spatial_features(Xte, tte, lag_set=args.lags)
     Wn_te = ((W - d["mu_x"]) / d["sd_x"]).astype(np.float32)
     Gn_te = ((GRAD - d["mu_grad"]) / d["sd_grad"]).astype(np.float32)
     Tn_te = ((TD - d["mu_td"]) / d["sd_td"]).astype(np.float32)
     pred_te = _predict_00z_module(ens, Wn_te, Gn_te, Tn_te, device)
-    assert not np.isnan(pred_te).any(), "NaN en pred_test zeroz_standalone"
+    assert not np.isnan(pred_te).any(), f"NaN en pred_test {member_name}"
 
-    p_model = refit_dir / "zeroz_standalone.pt"
-    p_norm = refit_dir / "norm_zeroz_standalone.npz"
-    p_pred = save_pred_test(pred_te, tte, "zeroz_standalone", seeds[0], refit_dir)
+    p_model = refit_dir / f"{member_name}.pt"
+    p_norm = refit_dir / f"norm_{member_name}.npz"
+    p_pred = save_pred_test(pred_te, tte, member_name, seeds[0], refit_dir)
     torch.save({k: v.detach().cpu() for k, v in ens.state_dict().items()}, p_model)
     np.savez_compressed(
         p_norm,
@@ -227,8 +248,11 @@ def run_refit(args) -> Dict:
         mu_grad=d["mu_grad"], sd_grad=d["sd_grad"], clim_trn=d["clim_trn"], anom_sd=d["anom_sd"],
         lag_set=np.array(args.lags), n_members=np.array(len(seeds)), w0=np.array(args.w0),
         seeds=np.array(seeds), pred_test_file=np.array(p_pred.name),
+        member_name=np.array(member_name), use_ridge=np.array(bool(args.with_ridge)),
+        ridge_rx=np.array(int(args.ridge_rx)), ridge_ry=np.array(int(args.ridge_ry)),
+        ridge_lam=np.array(float(args.ridge_lam)), ridge_weight=np.array(float(args.ridge_weight)),
     )
-    print(f"[zeroz_standalone refit] listo en {time.time() - t0:.1f}s -> {p_model}, {p_pred}")
+    print(f"[{member_name} refit] listo en {time.time() - t0:.1f}s -> {p_model}, {p_pred}")
     return {"model": str(p_model), "norm": str(p_norm), "pred_test": str(p_pred)}
 
 
@@ -242,6 +266,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lr", type=float, default=2e-3)
     p.add_argument("--wd", type=float, default=0.05)
     p.add_argument("--noise-std", type=float, default=0.04)
+    p.add_argument("--with-ridge", action="store_true", help="añade ZeroZRidgeBranch cerrada sobre t=00Z")
+    p.add_argument("--ridge-rx", type=int, default=80)
+    p.add_argument("--ridge-ry", type=int, default=80)
+    p.add_argument("--ridge-lam", type=float, default=1200.0)
+    p.add_argument("--ridge-weight", type=float, default=0.65)
+    p.add_argument("--tag", default="")
     p.add_argument("--recency-weights", default="v8")
     p.add_argument("--lags", choices=sorted(LAG_SETS), default="default")
     p.add_argument("--folds", default="1,2,3")
@@ -258,6 +288,7 @@ def main(argv=None) -> Dict:
     args = build_parser().parse_args(argv)
     if args.smoke:
         args.epochs, args.cpu, args.seeds = 2, True, "42"
+        args.ridge_rx, args.ridge_ry = min(args.ridge_rx, 8), min(args.ridge_ry, 8)
         if args.out_dir is None:
             args.out_dir = tempfile.mkdtemp(prefix="zeroz_smoke_")
     if args.out_dir is None:

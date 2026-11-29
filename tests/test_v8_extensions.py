@@ -517,3 +517,119 @@ def test_mos_ridge_module_roundtrip_and_smoke(tmp_path):
 
     r = mos_ridge.main(["--smoke", "--folds", "3", "--out-dir", str(tmp_path / "mos"), "--no-registro"])
     assert np.isfinite(r["cv_media"])
+
+
+def test_zero_z_hybrid_ridge_roundtrip_and_smoke(tmp_path):
+    from ensemble_vn import EnsembleVN, build_member_model
+    from zero_z import ZeroZStandaloneEnsemble
+    import run_zero_z_standalone
+
+    ctx, inp = _ctx(), _inputs()
+    z0_mod = ZeroZStandaloneEnsemble(
+        ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], n_members=1, w0=8, dropout=0.0,
+        use_ridge=True, ridge_rx=8, ridge_ry=8, ridge_weight=0.65,
+    ).eval()
+    xt = torch.randn(8, 17, 13, 4)
+    gb = torch.randn(8, 6, 17, 13)
+    tb = torch.randn(8, 1, 17, 13)
+    y0_t = torch.randn(8, 70, 35, 4) * 5.0 + 280.0
+    z0_mod.ridge_branch.fit_closed_form(xt, gb, tb, y0_t, lam=100.0)
+    with torch.no_grad():
+        y_ref = z0_mod(inp[0][:, 4], inp[3], inp[4])
+    assert y_ref.shape == (2, 70, 35, 4) and torch.isfinite(y_ref).all()
+
+    m2d = build_member_model(
+        "unet", ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], w=16, dropout=0.0,
+    ).eval()
+    cfg = [{"name": "unet_7", "arch": "unet", "width": 16, "fno_modes": None}]
+    z0_cfg = {"n_members": 1, "w0": 8, "use_ridge": True, "ridge_rx": 8, "ridge_ry": 8, "ridge_weight": 0.65, "alpha": 1.0}
+    ens = EnsembleVN(
+        ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], cfg, np.ones((1, 4), np.float32),
+        zero_z_override_cfg=z0_cfg,
+    ).eval()
+    ens.load_members([m2d.state_dict()])
+    ens.load_zero_z_override(z0_mod.state_dict())
+
+    h0 = torch.tensor([0, 3])
+    with torch.no_grad():
+        out = ens(inp[0], inp[1], inp[2], inp[3], inp[4], h0)
+    y_ref_c = torch.cat([y_ref[:1, ..., :1].clamp(0, 100), y_ref[:1, ..., 1:]], dim=-1)
+    assert torch.allclose(out[:1], y_ref_c, atol=1e-5)
+
+    res = run_zero_z_standalone.main(["--with-ridge", "--smoke", "--folds", "3", "--out-dir", str(tmp_path / "z0h")])
+    assert np.isfinite(res["cv_00z"]) and res["member"] == "zeroz_hybrid"
+
+
+def test_eof_mlp_module_roundtrip_and_smoke(tmp_path):
+    from ensemble_vn import EnsembleVN, build_member_model, member_config_from_norm
+    import eof_mlp
+
+    ctx, inp = _ctx(), _inputs()
+    m = build_member_model(
+        "eof_mlp", ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], w=32, dropout=0.0, mos_rx=16, mos_ry=12, eof_n_seeds=1,
+    ).eval()
+    with torch.no_grad():
+        y = m(*inp)
+    assert y.shape == (2, 70, 35, 4) and torch.isfinite(y).all()
+
+    norm_em = {"arch": np.array("eof_mlp"), "width": np.array(32), "mos_rx": np.array(16), "mos_ry": np.array(12), "eof_n_seeds": np.array(1)}
+    cfg = [member_config_from_norm(norm_em, "eof-mlp-r16y12_42")]
+    ens = EnsembleVN(
+        ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], cfg, np.ones((1, 4), np.float32),
+    ).eval()
+    ens.load_members([m.state_dict()])
+    with torch.no_grad():
+        ye = ens(*inp)
+    y_c = torch.cat([y[..., :1].clamp(0, 100), y[..., 1:]], dim=-1)
+    assert torch.allclose(ye, y_c, atol=1e-5)
+
+    r = eof_mlp.main(["--smoke", "--folds", "3", "--out-dir", str(tmp_path / "emlp"), "--no-registro"])
+    assert np.isfinite(r["cv_media"])
+
+
+def test_var_focus_uv_rht_smoke(tmp_path):
+    import run_cv
+    import run_cv_seq
+
+    s_uv = run_cv.main(["--model", "unet", "--width", "16", "--var-focus", "uv", "--smoke", "--folds", "3", "--out-dir", str(tmp_path / "uv"), "--no-registro"])
+    assert np.isfinite(s_uv["cv_media"]) and s_uv["member"] == "unet-uv"
+    s_rht = run_cv_seq.main(["--model", "sequnet", "--width", "16", "--var-focus", "rht", "--smoke", "--folds", "3", "--out-dir", str(tmp_path / "rht"), "--no-registro"])
+    assert np.isfinite(s_rht["cv_media"]) and s_rht["member"] == "sequnet-rht"
+
+
+def test_phys_extra_roundtrip_and_smoke(tmp_path):
+    from ensemble_vn import EnsembleVN, build_member_model, member_config_from_norm
+    import run_cv
+    import run_cv_seq
+
+    ctx, inp = _ctx(), _inputs()
+    torch.manual_seed(21)
+    m = build_member_model(
+        "unet", ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], w=16, dropout=0.0, adaptive_anchor=True, phys_extra=True,
+    ).eval()
+    with torch.no_grad():
+        y = m(*inp)
+    assert y.shape == (2, 70, 35, 4) and torch.isfinite(y).all()
+
+    norm_px = {"arch": np.array("unet"), "width": np.array(16), "adaptive_anchor": np.array(True), "phys_extra": np.array(True)}
+    cfg = [member_config_from_norm(norm_px, "unet-aa-px_21")]
+    ens = EnsembleVN(
+        ctx["grid"], ctx["topo"], ctx["lapse_delta_norm"], ctx["dem_delta_km"],
+        ctx["mu_x"], ctx["sd_x"], ctx["anom_sd"], cfg, np.ones((1, 4), np.float32),
+    ).eval()
+    ens.load_members([m.state_dict()])
+    with torch.no_grad():
+        ye = ens(*inp)
+    y_c = torch.cat([y[..., :1].clamp(0, 100), y[..., 1:]], dim=-1)
+    assert torch.allclose(ye, y_c, atol=1e-5)
+
+    s1 = run_cv.main(["--model", "unet", "--width", "16", "--adaptive-anchor", "--phys-extra", "--smoke", "--folds", "3", "--out-dir", str(tmp_path / "px"), "--no-registro"])
+    assert np.isfinite(s1["cv_media"]) and s1["member"] == "unet-aa-px"
+    s2 = run_cv_seq.main(["--model", "sequnet", "--width", "16", "--adaptive-anchor", "--phys-extra", "--smoke", "--folds", "3", "--out-dir", str(tmp_path / "spx"), "--no-registro"])
+    assert np.isfinite(s2["cv_media"]) and s2["member"] == "sequnet-aa-px"

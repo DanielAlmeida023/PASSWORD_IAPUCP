@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 
 from daily_seq_model import DAILY_SEQ_CLASSES, predict_daily_seq_v8
+from eof_mlp import SynopticEOFResMLP
 from mos_ridge import ResidualDualSVDMOS
 from seq_model import SEQ_CLASSES, predict_seq_v8
 from train_v7 import FNOBlock2D, predict_v7
@@ -52,6 +53,7 @@ ARCH_CLASSES = {
     "axial": DirectResAxialNetV8,
     "cnxunet": DirectResCNXUNetV8,
     "mos_ridge": ResidualDualSVDMOS,
+    "eof_mlp": SynopticEOFResMLP,
     **SEQ_CLASSES,
     **DAILY_SEQ_CLASSES,
 }
@@ -66,7 +68,9 @@ def build_member_model(arch: str, grid, topo, lapse_delta_norm, dem_delta_km, mu
                        topo_extra: Optional[torch.Tensor] = None, wind_head: bool = False,
                        adaptive_anchor: bool = False, zero_z: bool = False,
                        bc_anchor: bool = False, hour_film: bool = False,
-                       mos_rx: Optional[int] = None, mos_ry: Optional[int] = None) -> nn.Module:
+                       phys_extra: bool = False,
+                       mos_rx: Optional[int] = None, mos_ry: Optional[int] = None,
+                       eof_n_seeds: Optional[int] = None) -> nn.Module:
     """
     Construye un miembro DirectRes*V8 (única definición; run_cv.build_model la usa).
     topo_extra : None (default) o tensor (K, 70, 35) de topo_extra.build_topo_extra_features -> se concatena
@@ -84,6 +88,11 @@ def build_member_model(arch: str, grid, topo, lapse_delta_norm, dem_delta_km, mu
             grid, topo, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
             rx=int(mos_rx or w), ry=int(mos_ry or 128),
         )
+    if arch == "eof_mlp":
+        return SynopticEOFResMLP(
+            grid, topo, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd,
+            w=w, dropout=dropout, rx=int(mos_rx or 256), ry=int(mos_ry or 128), n_seeds=int(eof_n_seeds or 3),
+        )
     if topo_extra is not None:
         topo = torch.cat([topo, topo_extra.to(device=topo.device, dtype=topo.dtype)], dim=0)
     kw = {}
@@ -97,6 +106,8 @@ def build_member_model(arch: str, grid, topo, lapse_delta_norm, dem_delta_km, mu
         kw["bc_anchor"] = True
     if hour_film and arch not in DAILY_SEQ_CLASSES:
         kw["hour_film"] = True
+    if phys_extra and arch not in DAILY_SEQ_CLASSES:
+        kw["phys_extra"] = True
     model = ARCH_CLASSES[arch](grid, topo, lapse_delta_norm, dem_delta_km, mu_x, sd_x, anom_sd, w=w, dropout=dropout, **kw)
     if arch == "fno" and fno_modes is not None:
         m1, m2 = (int(x) for x in fno_modes)
@@ -137,9 +148,11 @@ def member_config_from_norm(norm: Dict[str, np.ndarray], name: str) -> Dict:
         "adaptive_anchor": bool(_scalar(norm, "adaptive_anchor", False)),
         "bc_anchor": bool(_scalar(norm, "bc_anchor", False)),
         "hour_film": bool(_scalar(norm, "hour_film", False)),
+        "phys_extra": bool(_scalar(norm, "phys_extra", False)),
         "zero_z": bool(_scalar(norm, "zero_z", False)),
         **({"seq_len": int(_scalar(norm, "seq_len", 16))} if arch in SEQ_CLASSES else {}),
-        **({"mos_rx": int(_scalar(norm, "mos_rx", 256)), "mos_ry": int(_scalar(norm, "mos_ry", 128))} if arch == "mos_ridge" else {}),
+        **({"mos_rx": int(_scalar(norm, "mos_rx", 256)), "mos_ry": int(_scalar(norm, "mos_ry", 128))} if arch in ("mos_ridge", "eof_mlp") else {}),
+        **({"eof_n_seeds": int(_scalar(norm, "eof_n_seeds", 3))} if arch == "eof_mlp" else {}),
     }
 
 
@@ -232,7 +245,9 @@ class EnsembleVN(nn.Module):
                                zero_z=bool(c.get("zero_z", False)),
                                bc_anchor=bool(c.get("bc_anchor", False)),
                                hour_film=bool(c.get("hour_film", False)),
-                               mos_rx=c.get("mos_rx"), mos_ry=c.get("mos_ry"))
+                               phys_extra=bool(c.get("phys_extra", False)),
+                               mos_rx=c.get("mos_rx"), mos_ry=c.get("mos_ry"),
+                               eof_n_seeds=c.get("eof_n_seeds"))
             for c in members_config
         ])
         self.register_buffer("blend_weights", torch.tensor(bw, dtype=torch.float32))
@@ -244,6 +259,10 @@ class EnsembleVN(nn.Module):
                 n_members=int(zero_z_override_cfg.get("n_members", 3)),
                 w0=int(zero_z_override_cfg.get("w0", 24)),
                 dropout=0.0,
+                use_ridge=bool(zero_z_override_cfg.get("use_ridge", False)),
+                ridge_rx=int(zero_z_override_cfg.get("ridge_rx", 80)),
+                ridge_ry=int(zero_z_override_cfg.get("ridge_ry", 80)),
+                ridge_weight=float(zero_z_override_cfg.get("ridge_weight", 0.65)),
             )
         else:
             self.zero_z_override = None

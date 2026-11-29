@@ -15,6 +15,7 @@ Solo usa la data oficial de la competencia (competition_sources). Nada se public
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,8 +31,22 @@ DATASET_SLUG = "password-src"
 
 
 def kaggle_user() -> str:
+    env_user = os.environ.get("KAGGLE_USERNAME", "").strip()
+    if env_user:
+        return env_user
     cfg = Path.home() / ".kaggle" / "kaggle.json"
-    return json.loads(cfg.read_text(encoding="utf-8"))["username"]
+    if cfg.exists():
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        if data.get("username"):
+            return str(data["username"]).strip()
+    out = kg("config", "view", check=False)
+    m = re.search(r"-\s*username:\s*(\S+)", out)
+    if m and m.group(1) not in ("None", "null"):
+        return m.group(1).strip()
+    raise SystemExit(
+        "[kaggle] No se pudo detectar el usuario de Kaggle (revisa KAGGLE_USERNAME, "
+        "~/.kaggle/kaggle.json o ACCESS_TOKEN via `kaggle config view`)."
+    )
 
 
 def kg(*args: str, check: bool = True) -> str:
@@ -47,7 +62,7 @@ def cmd_sync(_: argparse.Namespace) -> None:
     user = kaggle_user()
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "ds"
-        shutil.copytree(SRC, d, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(SRC, d, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*_v9.py"))
         meta = {"title": "password-src", "id": f"{user}/{DATASET_SLUG}", "licenses": [{"name": "CC0-1.0"}]}
         (d / "dataset-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         status = kg("datasets", "status", f"{user}/{DATASET_SLUG}", check=False)
@@ -114,11 +129,35 @@ def cmd_status(ns: argparse.Namespace) -> None:
     print(kg("kernels", "status", f"{kaggle_user()}/password-{ns.name}".lower(), check=False))
 
 
+def collect_outputs(name: str) -> dict:
+    out = OUT / name / "out"
+    copied = {"oof": [], "refit": []}
+    for sub in ("oof", "refit"):
+        src = out / sub
+        if src.exists():
+            dst = ROOT / "kaggle_pipeline" / "experiments" / sub
+            dst.mkdir(parents=True, exist_ok=True)
+            for f in src.iterdir():
+                if f.is_file():
+                    shutil.copy2(f, dst / f.name)
+                    copied[sub].append(f.name)
+    for f in out.glob("*") if out.exists() else []:
+        if f.is_file() and f.name.startswith(("model_", "norm_", "pred_test_", "sub_")):
+            dst = ROOT / "kaggle_pipeline" / "experiments" / "refit"
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dst / f.name)
+            copied["refit"].append(f.name)
+    return copied
+
+
 def cmd_fetch(ns: argparse.Namespace) -> None:
     dest = OUT / ns.name
     dest.mkdir(parents=True, exist_ok=True)
     print(kg("kernels", "output", f"{kaggle_user()}/password-{ns.name}".lower(), "-p", str(dest), "--force", check=False))
     print(f"[fetch] salidas en {dest}")
+    if getattr(ns, "collect", False):
+        copied = collect_outputs(ns.name)
+        print(f"[collect] copiados oof={len(copied['oof'])} refit={len(copied['refit'])}")
 
 
 def main() -> None:
@@ -129,9 +168,11 @@ def main() -> None:
     r.add_argument("--name", required=True)
     r.add_argument("--script", default="run_cv.py")
     r.add_argument("args", nargs=argparse.REMAINDER)
-    for c in ("status", "fetch"):
-        s = sub.add_parser(c)
-        s.add_argument("--name", required=True)
+    st = sub.add_parser("status")
+    st.add_argument("--name", required=True)
+    ft = sub.add_parser("fetch")
+    ft.add_argument("--name", required=True)
+    ft.add_argument("--collect", action="store_true", help="copia oof/ y refit/ a kaggle_pipeline/experiments/")
     ns = p.parse_args()
     if getattr(ns, "args", None) and ns.args and ns.args[0] == "--":
         ns.args = ns.args[1:]

@@ -674,6 +674,7 @@ def train_member_v7(
     stop_epoch: int = 0,
     mixup_alpha: float = 0.0,
     mixup_p: float = 0.5,
+    select_weights=None,
 ):
     """
     loss_weights : None o secuencia de 4 pesos por variable [RH, T, U, V] para la pérdida skill
@@ -691,6 +692,10 @@ def train_member_v7(
     if loss_weights is not None:
         lw_t = torch.tensor(np.asarray(loss_weights, dtype=np.float32), device=device)
         lw_t = lw_t / lw_t.sum()
+    sw_sel = None
+    if select_weights is not None:
+        arr = np.asarray(select_weights, dtype=np.float64)
+        sw_sel = arr / arr.sum()
     if bool(getattr(model, "bc_anchor", False)):
         itr0 = np.where(trn_mask)[0]
         model.anchor.init_from_train(
@@ -789,10 +794,14 @@ def train_member_v7(
 
         vp_live = predict_v7(model, Wn[val_mask], Mn[val_mask], Sn[val_mask], Gn[val_mask], Tn[val_mask], h_tr[val_mask], device)
         sc_live, rmse_live, skill_live = evaluate_skill_score(vp_live, Ytr[val_mask], clim_rmse_val)
+        if sw_sel is not None:
+            sc_live = float(sum(skill_live[v] * float(w) for v, w in zip(VARS, sw_sel)))
         sc_ema, rmse_ema, skill_ema = -1e9, {}, {}
         if ep >= 5:
             vp_ema = predict_v7(ema_model, Wn[val_mask], Mn[val_mask], Sn[val_mask], Gn[val_mask], Tn[val_mask], h_tr[val_mask], device)
             sc_ema, rmse_ema, skill_ema = evaluate_skill_score(vp_ema, Ytr[val_mask], clim_rmse_val)
+            if sw_sel is not None:
+                sc_ema = float(sum(skill_ema[v] * float(w) for v, w in zip(VARS, sw_sel)))
 
         if sc_ema >= sc_live:
             sc_ep, rmse_ep, skill_ep, src_ep, cand = sc_ema, rmse_ema, skill_ema, "EMA", ema_model

@@ -59,8 +59,15 @@ def main() -> None:
     for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
-            name, args = [p.strip() for p in line.split("|", 1)]
-            jobs.append((name, shlex.split(args)))
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 2:
+                name, args = parts
+                script = "run_cv.py"
+            elif len(parts) == 3:
+                name, script, args = parts
+            else:
+                raise ValueError(f"Formato inválido en jobs.txt: {line!r}")
+            jobs.append((name, script, shlex.split(args)))
     STATE.parent.mkdir(parents=True, exist_ok=True)
     st = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     while True:
@@ -75,9 +82,9 @@ def main() -> None:
             elif s in ("RUNNING", "QUEUED"):
                 st[n] = s
         running = [n for n, s in st.items() if s in ("RUNNING", "QUEUED", "LAUNCHED")]
-        pending = [(n, a) for n, a in jobs if n not in st]
-        for n, a in pending[: max(0, MAX_RUNNING - len(running))]:
-            out = sh("run", "--name", n, "--", *a)
+        pending = [(n, sc, a) for n, sc, a in jobs if n not in st]
+        for n, sc, a in pending[: max(0, MAX_RUNNING - len(running))]:
+            out = sh("run", "--name", n, "--script", sc, "--", *a)
             ok = "successfully pushed" in out.lower()
             st[n] = "LAUNCHED" if ok else "PUSH_FAIL"
             print(f"{time.strftime('%H:%M')} launch {n}: {'ok' if ok else out.strip()[-200:]}", flush=True)

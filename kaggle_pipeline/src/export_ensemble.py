@@ -151,17 +151,27 @@ def export(members: Sequence[str], blend: str, refit_dir, out_dir, sub_dir=None,
     z0_cfg, z0_sd, z0_pred_ref = None, None, None
     if zero_z_override is not None:
         z0_model_path = Path(zero_z_override)
-        z0_norm_path = z0_model_path.parent / "norm_zeroz_standalone.npz"
+        z0_stem = z0_model_path.stem  # 'zeroz_standalone' o 'zeroz_hybrid'
+        z0_norm_path = z0_model_path.parent / f"norm_{z0_stem}.npz"
+        if not z0_norm_path.exists():
+            z0_norm_path = z0_model_path.parent / "norm_zeroz_standalone.npz"
         z0_norm = dict(np.load(z0_norm_path))
-        shared_norm_stats([norms[0], z0_norm], [members[0], "zeroz_standalone"])
+        shared_norm_stats([norms[0], z0_norm], [members[0], z0_stem])
         z0_cfg = {
             "n_members": int(np.asarray(z0_norm["n_members"])),
             "w0": int(np.asarray(z0_norm["w0"])),
             "seeds": [int(x) for x in np.asarray(z0_norm["seeds"]).tolist()],
             "alpha": float(zero_z_alpha),
+            "use_ridge": bool(np.asarray(z0_norm["use_ridge"])) if "use_ridge" in z0_norm else False,
+            **({
+                "ridge_rx": int(np.asarray(z0_norm["ridge_rx"])),
+                "ridge_ry": int(np.asarray(z0_norm["ridge_ry"])),
+                "ridge_weight": float(np.asarray(z0_norm["ridge_weight"])),
+            } if ("use_ridge" in z0_norm and bool(np.asarray(z0_norm["use_ridge"]))) else {}),
         }
         z0_sd = torch.load(z0_model_path, map_location="cpu", weights_only=True)
-        z0_pred_ref = load_pred_test("zeroz_standalone", z0_cfg["seeds"][0], z0_model_path.parent)
+        z0_pred_member = str(np.asarray(z0_norm["member_name"])) if "member_name" in z0_norm else "zeroz_standalone"
+        z0_pred_ref = load_pred_test(z0_pred_member, z0_cfg["seeds"][0], z0_model_path.parent)
     stats = shared_norm_stats(norms, members)
     lag_set = str(stats["lag_set"])
     W, blend_src = resolve_blend(blend, members, blend_key)
