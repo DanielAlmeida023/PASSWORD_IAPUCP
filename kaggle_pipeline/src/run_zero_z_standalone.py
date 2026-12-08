@@ -34,7 +34,7 @@ from paths import DATA_DIR, OUT_DIR  # noqa: E402
 from run_cv import load_data, parse_recency, recency_sample_weights  # noqa: E402
 from seed import seed_everything  # noqa: E402
 from train import extract_hour_utc, smooth_2d  # noqa: E402
-from train_v7 import LAG_SETS, build_v7_temporal_and_spatial_features, prepare_split_tensors  # noqa: E402
+from train_v7 import DIRECT_LAG_SETS, build_v7_temporal_and_spatial_features, prepare_split_tensors  # noqa: E402
 from zero_z import ZeroZPhysBranch, ZeroZStandaloneEnsemble  # noqa: E402
 
 
@@ -273,7 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ridge-weight", type=float, default=0.65)
     p.add_argument("--tag", default="")
     p.add_argument("--recency-weights", default="v8")
-    p.add_argument("--lags", choices=sorted(LAG_SETS), default="default")
+    p.add_argument("--lags", choices=sorted(DIRECT_LAG_SETS), default="default")
     p.add_argument("--folds", default="1,2,3")
     p.add_argument("--refit", action="store_true")
     p.add_argument("--data-dir", default=str(DATA_DIR))

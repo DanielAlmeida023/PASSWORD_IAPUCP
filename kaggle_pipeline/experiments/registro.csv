@@ -88,3 +88,11 @@ fecha,id_exp,descripcion,cv_fold1,cv_fold2,cv_fold3,cv_media,skill_RH,skill_T,sk
 2026-11-29 17:04,cv_EOF-HGB_32eofs,"DISCARDED: HistGradientBoostingRegressor 32 EOFs (03-21Z=0.3229, empeoro blend -0.00088)",0.2942,0.3629,0.3228,0.3291,,,,,,,65b2ea4-dirty
 2026-11-29 17:04,zeroz_hybrid_42,"ZeroZStandalone + ZeroZRidgeBranch t=00Z (rx=80 ry=80 lam=1200 w=0.65), 00Z_skill=0.7741 (f1=0.7589 f2=0.8157 f3=0.7553)",0.7589,0.8157,0.7553,0.7741,,,,,,refit/zeroz_hybrid.pt,65b2ea4-dirty
 2026-11-29 17:04,vn22_eof_z0h,"EnsembleVN 22 miembros (20 neu podando fno-z0_304 a 4.1% c/u + mos_ridge 9% + eof_mlp 9% + zeroz_hybrid a=0.95), 84.06 MB FP16, 03-21Z=0.4129, 00Z=0.7745, paridad CPU 48h OK",0.3955,0.4525,0.4146,0.4221,0.5820,0.5850,0.2948,0.2267,0.51042,sub_20261129_vn22_eof_z0h_cv0.4221.csv,65b2ea4-dirty
+2026-12-08 16:14,k3_kernel_local,"Kernel regional con analogos GFS por hora UTC; ventana -2,-1,0",0.3493,0.4246,0.3763,0.3854,0.5473,0.5526,0.2566,0.1852,,,71069db-dirty
+2026-12-08 16:14,k3_unet_zero_control,"Control U-Net s42 y corrector 00Z, ventana de tres horas",0.3668,0.4257,0.3884,0.3953,0.5466,0.5600,0.2724,0.2021,,,71069db-dirty
+2026-12-08 16:14,k3_kernel_unet_zero,"35% kernel local + 65% U-Net, override 00Z a 0.95",0.3797,0.4428,0.4011,0.4093,0.5610,0.5732,0.2865,0.2165,,,71069db-dirty
+2026-12-08 16:14,k3_kernel_solar,"Kernel + U-Net y fase solar por fecha, descartado",0.3806,0.4421,0.4007,0.4091,0.5603,0.5733,0.2865,0.2164,,,71069db-dirty
+2026-12-08 16:14,k3_kernel_flujo,"Kernel + U-Net y ancla GFS calibrada por pixel, descartado",0.3821,0.4390,0.3987,0.4075,0.5571,0.5729,0.2856,0.2143,,,71069db-dirty
+2026-12-08 16:14,k3_kernel_unet_mos_eof,Mezcla U-Net/kernel con MOS y EOF al 9% cada uno,0.3804,0.4459,0.4024,0.4110,0.5636,0.5754,0.2875,0.2176,,,71069db-dirty
+2026-12-08 16:14,k3_kernel_convnext_unet,"Dos redes de tres horas y kernel local, override 00Z al 95%",0.3856,0.4501,0.4044,0.4144,0.5657,0.5776,0.2913,0.2228,,sub_three_hour_ensemble_cv0.4144.csv,71069db-dirty
+2026-12-08 16:14,k3_kernel_convnext_mos_eof,"Dos redes, kernel, 00Z y MOS/EOF; debajo de vn22 en los tres folds",0.3849,0.4514,0.4044,0.4146,0.5671,0.5785,0.2907,0.2221,,sub_three_hour_synoptic_cv0.4146.csv,71069db-dirty
