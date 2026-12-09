@@ -1,0 +1,27 @@
+{
+  "candidato": "sub_3h_mezcla_fija_cv0.4164.csv",
+  "cv": 0.41639783762461735,
+  "variante": "mezcla_fija",
+  "cv_daniel": 0.4221,
+  "publico_daniel": 0.51042,
+  "mejora_vs_daniel": -0.0057021623753826245,
+  "folds": [
+    0.3891362286318288,
+    0.45292567390275446,
+    0.40538577945485044
+  ],
+  "folds_daniel": [
+    0.3955,
+    0.4525,
+    0.4146
+  ],
+  "mae_entre_predicciones": {
+    "RH": 1.6616579653679664,
+    "T": 0.1391330952380952,
+    "U": 0.21164164502164506,
+    "V": 0.1782891079158936
+  },
+  "filas": 646800,
+  "sha256": "cf95f81d4e55638ae87fe86c5a998bd7f2784ae541c835ab746709169b86edf4",
+  "kaggle_nuevo": "sin enviar"
+}

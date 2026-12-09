@@ -96,3 +96,6 @@ fecha,id_exp,descripcion,cv_fold1,cv_fold2,cv_fold3,cv_media,skill_RH,skill_T,sk
 2026-12-08 16:14,k3_kernel_unet_mos_eof,Mezcla U-Net/kernel con MOS y EOF al 9% cada uno,0.3804,0.4459,0.4024,0.4110,0.5636,0.5754,0.2875,0.2176,,,71069db-dirty
 2026-12-08 16:14,k3_kernel_convnext_unet,"Dos redes de tres horas y kernel local, override 00Z al 95%",0.3856,0.4501,0.4044,0.4144,0.5657,0.5776,0.2913,0.2228,,sub_three_hour_ensemble_cv0.4144.csv,71069db-dirty
 2026-12-08 16:14,k3_kernel_convnext_mos_eof,"Dos redes, kernel, 00Z y MOS/EOF; debajo de vn22 en los tres folds",0.3849,0.4514,0.4044,0.4146,0.5671,0.5785,0.2907,0.2221,,sub_three_hour_synoptic_cv0.4146.csv,71069db-dirty
+2026-12-08,relevo_3h_mezcla_fija,Ensamble temporal de tres horas con especialista 00Z,0.389136,0.452926,0.405386,0.416398,0.567429,0.579987,0.292399,0.225776,,sub_3h_mezcla_fija_cv0.4164.csv,982465b+relevo_3h
+2026-12-08,relevo_3h_mezcla_progresiva,Ensamble temporal de tres horas con especialista 00Z,0.389136,0.451993,0.405377,0.416114,0.567132,0.579905,0.291988,0.225430,,sub_3h_mezcla_progresiva_cv0.4161.csv,982465b+relevo_3h
+2026-12-08,relevo_3h_mezcla_por_escala,Ensamble temporal de tres horas con especialista 00Z,0.389136,0.451766,0.405491,0.416103,0.566921,0.580071,0.292002,0.225416,,sub_3h_mezcla_por_escala_cv0.4161.csv,982465b+relevo_3h

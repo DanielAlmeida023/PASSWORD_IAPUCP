@@ -1,0 +1,9 @@
+﻿fold,modelo,rh_rmse,rh_skill,score_4_variables
+1,ensamble_anterior,8.769793,0.551783,0.384864
+1,mezcla_punto_rocio,8.762033,0.552179,0.384963
+2,ensamble_anterior,8.593030,0.702869,0.451423
+2,mezcla_punto_rocio,8.584080,0.703178,0.451500
+3,ensamble_anterior,8.599622,0.491726,0.404415
+3,mezcla_punto_rocio,8.673107,0.487383,0.403329
+ponderado,ensamble_anterior,,0.567080,0.414607
+ponderado,mezcla_punto_rocio,,0.565081,0.414107
